@@ -313,13 +313,16 @@ fn works_without(daemon: &Daemon, work: impl FnOnce() + Send + 'static) -> bool 
     finished
 }
 
-fn can_be_direct() -> bool {
-    std::env::var_os("SQUEEZEFS_TEST_PROGRAM").is_some() || rustix::process::geteuid().is_root()
+fn can_be_direct(source: &Path) -> bool {
+    const OVERLAY: i64 = 0x794c_7630;
+    let allowed = std::env::var_os("SQUEEZEFS_TEST_PROGRAM").is_some() || rustix::process::geteuid().is_root();
+    allowed && rustix::fs::statfs(source).unwrap().f_type as i64 != OVERLAY
 }
 
 #[test]
 fn kernel_uses_plain_files_itself() {
     let source = test_dir();
+    let can_be_direct = can_be_direct(source.path());
     let daemon = Daemon::start(&["--delay=0", "--idle-threshold=100"], source.path());
     let path = source.path().join("plain");
     let noise = random(3 << 20);
@@ -333,10 +336,10 @@ fn kernel_uses_plain_files_itself() {
         file.read_exact_at(&mut back, 0).unwrap();
         assert!(back == content);
     });
-    if can_be_direct() {
+    if can_be_direct {
         assert!(direct, "had to ask");
     } else {
-        skip("passthrough needs root or a program with CAP_SYS_ADMIN");
+        skip("direct access needs CAP_SYS_ADMIN, and no other layer below");
     }
     assert_eq!(fs::metadata(&path).unwrap().len(), noise.len() as u64);
     assert!(fs::read(&path).unwrap() == noise);
@@ -382,8 +385,8 @@ fn rights_go_when_others_write() {
         "dd if=/dev/zero of=\"$1\" bs=4096 count=3 conv=notrunc 2>/dev/null",
     ] {
         fs::write(&path, text(20_000)).unwrap();
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o6777)).unwrap();
-        if mode() != 0o6777 {
+        let set = fs::set_permissions(&path, fs::Permissions::from_mode(0o6777));
+        if set.is_err() || mode() != 0o6777 {
             return skip("no permissions here");
         }
         as_other(script);

@@ -26,6 +26,7 @@ cleanup() {
         "${sudo[@]}" umount "${mounted[i]}" || "${sudo[@]}" umount -l "${mounted[i]}"
     done
     "${sudo[@]}" rm -rf --one-file-system "$work"
+    rm -f "${privileged:-}"
 }
 trap cleanup EXIT
 "${sudo[@]}" true
@@ -36,9 +37,11 @@ mapfile -t tests < <(cargo test --no-run 2>&1 | sed -n 's/^ *Executable .*(\(.*\
 settings=()
 [ -z "${SQUEEZEFS_TEST_WRITE_CACHE:-}" ] || settings+=(SQUEEZEFS_TEST_WRITE_CACHE=1)
 if [ -n "${WITH_CAPABILITY:-}" ]; then
-    cp target/debug/squeezefs "$work/squeezefs"
-    "${sudo[@]}" setcap cap_sys_admin+p "$work/squeezefs"
-    settings+=("SQUEEZEFS_TEST_PROGRAM=$work/squeezefs")
+    # Not in $work, because capabilities of files do not count on many a /tmp
+    privileged=$PWD/target/squeezefs-with-capability
+    cp target/debug/squeezefs "$privileged"
+    "${sudo[@]}" setcap cap_sys_admin+p "$privileged"
+    settings+=("SQUEEZEFS_TEST_PROGRAM=$privileged")
 fi
 
 # Mounts filesystem $1 at $2

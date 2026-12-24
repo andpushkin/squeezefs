@@ -503,8 +503,8 @@ fn writing_takes_rights_away() {
     ];
     for way in ways {
         fs::write(m.at("program"), &content).unwrap();
-        fs::set_permissions(m.at("program"), fs::Permissions::from_mode(0o6755)).unwrap();
-        if mode() != 0o6755 {
+        let set = fs::set_permissions(m.at("program"), fs::Permissions::from_mode(0o6755));
+        if set.is_err() || mode() != 0o6755 {
             return skip("no permissions here");
         }
         way(&File::options().write(true).open(m.at("program")).unwrap());

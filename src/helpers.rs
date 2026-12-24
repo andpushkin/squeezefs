@@ -164,12 +164,17 @@ mod tests {
             let gate = gate.clone();
             helpers.run(move || drop(gate.wait()));
         }
-        helpers.finish();
-        std::thread::sleep(Duration::from_millis(50));
+        let all_idle = || {
+            while helpers.shared.state.lock().unwrap().idle.len() < 3 {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        };
+        all_idle();
         for _ in 0..20 {
             let tx = tx.clone();
             helpers.run(move || tx.send(std::thread::current().id()).unwrap());
-            std::thread::sleep(Duration::from_millis(5));
+            helpers.finish();
+            all_idle();
         }
         let ids: Vec<_> = rx.try_iter().collect();
         assert_eq!(ids.len(), 20);

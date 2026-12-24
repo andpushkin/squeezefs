@@ -1095,7 +1095,11 @@ impl Engine {
         let gid = if folder.mode & Mode::SGID.bits() != 0 { made.gid } else { owner.gid };
         if (made.uid, made.gid) != (owner.uid, gid) {
             let (uid, gid) = (rfs::Uid::from_raw(owner.uid), rfs::Gid::from_raw(gid));
-            rfs::chownat(self.lower.root(), path, Some(uid), Some(gid), AtFlags::SYMLINK_NOFOLLOW)?;
+            match rfs::chownat(self.lower.root(), path, Some(uid), Some(gid), AtFlags::SYMLINK_NOFOLLOW) {
+                // Root may do that, so it is the filesystem that has no owners, like vfat
+                Err(Errno::PERM) if rustix::process::geteuid().is_root() => return Ok(()),
+                result => result?,
+            }
             if made.kind() != FileType::Symlink && made.mode & 0o6000 != 0 {
                 rfs::chmodat(self.lower.root(), path, Mode::from_raw_mode(made.mode & 0o7777), AtFlags::empty())?;
             }
@@ -1499,7 +1503,14 @@ mod tests {
         }
 
         fn compress(&self, ino: u64) -> Outcome {
-            self.engine.compress(ino, &mut || true).unwrap()
+            // Another test that starts a program right now holds copies of our open files until exec
+            for _ in 0..20 {
+                match self.engine.compress(ino, &mut || true).unwrap() {
+                    Outcome::InUse => std::thread::sleep(Duration::from_millis(5)),
+                    outcome => return outcome,
+                }
+            }
+            Outcome::InUse
         }
 
         fn is_compressed(&self, name: &str) -> bool {
