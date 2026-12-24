@@ -53,7 +53,7 @@ impl Mount {
 
     fn on(source: &Path, mountpoint: &Path, delay: Duration, dirs: Vec<TempDir>) -> Mount {
         requests_get_their_own_pages();
-        let options = Options { level: 3, min_saving: 0.1, delay, recheck: false };
+        let options = Options { level: 3, min_saving: 0.3, delay, recheck: false };
         let mut lower = Lower::open(source);
         // Another test that starts fusermount3 right now holds a copy of the lock until exec
         wait_until("source is free", || {

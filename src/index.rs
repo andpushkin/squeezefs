@@ -14,7 +14,7 @@ use crate::lower::{HIDDEN, Lower, Time};
 const COMPRESSED: &str = "compressed";
 const CHECKED: &str = "checked";
 const COMPRESSED_TITLE: &[u8] = b"# Files that squeezefs compressed: size, stored size, modified, name\n";
-const CHECKED_TITLE: &[u8] = b"# Files that squeezefs checked and left alone: size, modified, name\n";
+const CHECKED_TITLE: &[u8] = b"# Files that squeezefs checked and left alone: size, modified, hash, name\n";
 
 /// A file that must be unpacked before use
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -30,6 +30,20 @@ pub struct Compressed {
 pub struct Checked {
     pub size: u64,
     pub mtime: Time,
+    /// See `policy::Samples`
+    pub hash: u64,
+}
+
+impl Checked {
+    pub fn is_current(&self, size: u64, mtime: Time) -> bool {
+        (self.size, self.mtime) == (size, mtime)
+    }
+
+    /// The file was changed. Perhaps it has the same content again, then the hash still tells.
+    pub fn outdated(self) -> Checked {
+        // Empty files are never checked
+        Checked { size: 0, mtime: (0, 0), ..self }
+    }
 }
 
 /// The lists of one folder
@@ -67,8 +81,10 @@ impl Index {
         let checked = read_list(lower, folder, CHECKED)
             .split(|byte| *byte == b'\n')
             .filter_map(|line| {
-                let (numbers, name) = fields(line, 2)?;
-                Some((name, Checked { size: numbers[0].parse().ok()?, mtime: parse_time(&numbers[1])? }))
+                let (numbers, name) = fields(line, 3)?;
+                let size = numbers[0].parse().ok()?;
+                let hash = u64::from_str_radix(&numbers[2], 16).ok()?;
+                Some((name, Checked { size, mtime: parse_time(&numbers[1])?, hash }))
             })
             .collect();
         // The number shows whether all of it arrived on the disk
@@ -97,7 +113,7 @@ impl Index {
         }
         let mut text = CHECKED_TITLE.to_vec();
         for (name, file) in &self.checked {
-            write!(text, "{}\t{}\t", file.size, format_time(file.mtime))?;
+            write!(text, "{}\t{}\t{:016x}\t", file.size, format_time(file.mtime), file.hash)?;
             escape(name, &mut text);
         }
         write_list(lower, folder, CHECKED, &text)?;
@@ -187,12 +203,16 @@ mod tests {
         Path::new(".")
     }
 
+    fn photo() -> Checked {
+        Checked { size: 52000, mtime: (1766552001, 123456789), hash: 0x00c0_ffee_0000_0001 }
+    }
+
     fn sample() -> Index {
         let mut index = Index { complete: true, ..Index::default() };
         index
             .compressed
             .insert("notes.txt".into(), Compressed { size: 1048576, stored: 23144, mtime: (1766552000, 5) });
-        index.checked.insert("photo.jpg".into(), Checked { size: 52000, mtime: (1766552001, 123456789) });
+        index.checked.insert("photo.jpg".into(), photo());
         index
     }
 
@@ -210,8 +230,8 @@ mod tests {
         );
         assert_eq!(
             read("checked"),
-            "# Files that squeezefs checked and left alone: size, modified, name\n\
-             52000\t1766552001.123456789\tphoto.jpg\n"
+            "# Files that squeezefs checked and left alone: size, modified, hash, name\n\
+             52000\t1766552001.123456789\t00c0ffee00000001\tphoto.jpg\n"
         );
     }
 
@@ -230,7 +250,7 @@ mod tests {
         let mut index = Index::default();
         for name in [&b"a\tb"[..], b"a\nb", b"a\\nb", b"\xff\xfe", b" ", b"# x", b"\\"] {
             let name = OsString::from_vec(name.to_vec());
-            index.checked.insert(name, Checked { size: 1, mtime: (-5, 0) });
+            index.checked.insert(name, Checked { size: 1, mtime: (-5, 0), hash: u64::MAX });
         }
         index.save(&lower, here()).unwrap();
         assert_eq!(Index::load(&lower, here()), index);
@@ -243,11 +263,13 @@ mod tests {
         fs::create_dir(dir.path().join(HIDDEN)).unwrap();
         fs::write(
             dir.path().join(HIDDEN).join("checked"),
-            "nonsense\n1\t2\n\n52000\t1766552001.123456789\tphoto.jpg\n5\tx.y\tname\n7\t1.0\t",
+            // The last but one is from before there was a hash
+            "nonsense\n1\t2\n\n52000\t1766552001.123456789\tc0ffee00000001\tphoto.jpg\n5\tx.y\t1\tname\n\
+             6\t1.0\told.jpg\n7\t1.0\t1\t",
         )
         .unwrap();
         let mut want = Index::default();
-        want.checked.insert("photo.jpg".into(), Checked { size: 52000, mtime: (1766552001, 123456789) });
+        want.checked.insert("photo.jpg".into(), photo());
         assert_eq!(Index::load(&lower, here()), want);
     }
 

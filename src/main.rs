@@ -51,7 +51,7 @@ struct Mount {
     #[arg(long, default_value_t = 25, value_parser = clap::value_parser!(u8).range(..=100))]
     idle_threshold: u8,
     /// Percentage of its size that a file must become smaller
-    #[arg(long, default_value_t = 10, value_parser = clap::value_parser!(u8).range(..=99))]
+    #[arg(long, default_value_t = 30, value_parser = clap::value_parser!(u8).range(..=99))]
     min_saving: u8,
     /// Let other users in too. Needs root, or `user_allow_other` in /etc/fuse.conf
     #[arg(long)]

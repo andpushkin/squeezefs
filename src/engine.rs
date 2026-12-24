@@ -385,11 +385,15 @@ impl Engine {
         }
     }
 
-    fn is_checked(&self, ino: u64, meta: &Meta) -> bool {
+    /// What was found out about the file, or about its content before a change
+    fn checked(&self, ino: u64) -> Option<Checked> {
         let tree = self.tree.read().unwrap();
-        let Some((folder, name)) = tree.name(ino) else { return false };
-        let entry = self.with_lists(&tree, folder, |lists| lists.checked.get(name).copied()).flatten();
-        entry == Some(Checked { size: meta.size, mtime: meta.mtime })
+        let (folder, name) = tree.name(ino)?;
+        self.with_lists(&tree, folder, |lists| lists.checked.get(name).copied())?
+    }
+
+    fn is_checked(&self, ino: u64, meta: &Meta) -> bool {
+        self.checked(ino).is_some_and(|entry| entry.is_current(meta.size, meta.mtime))
     }
 
     pub fn has_unsaved_lists(&self) -> bool {
@@ -509,9 +513,10 @@ impl Engine {
         self.with_lists(tree, folder, |lists| match lists.compressed.get(name) {
             Some(entry) => ((entry.stored, entry.mtime) == (meta.size, meta.mtime)).then_some(Layout::Packed(entry.size)),
             None => {
-                let checked = Checked { size: meta.size, mtime: meta.mtime };
+                let checked = lists.checked.get(name);
+                let is_checked = checked.is_some_and(|entry| entry.is_current(meta.size, meta.mtime));
                 let complete = lists.complete && lists.arriving == 0;
-                (complete || lists.checked.get(name) == Some(&checked)).then_some(Layout::Plain)
+                (complete || is_checked).then_some(Layout::Plain)
             }
         })?
     }
@@ -964,7 +969,7 @@ impl Engine {
         state.known = None;
         state.unchecked = true;
         // Its size and time may be the same as before
-        self.list(ino, None, None);
+        self.list(ino, None, self.checked(ino).map(Checked::outdated));
     }
 
     /// After the last handle was closed
@@ -1229,7 +1234,7 @@ impl Engine {
     /// `go_on` is called between pieces and may wait. The file can be used meanwhile.
     pub fn compress(&self, ino: u64, go_on: &mut dyn FnMut() -> bool) -> io::Result<Outcome> {
         let node = self.node(ino)?;
-        let (src, meta, version) = {
+        let (src, meta, checked, version) = {
             let mut state = node.state.lock().unwrap();
             if state.opens > 0 {
                 return Ok(Outcome::InUse);
@@ -1243,7 +1248,8 @@ impl Engine {
             {
                 return Ok(Outcome::Skipped);
             }
-            if self.is_checked(ino, &meta) {
+            let checked = self.checked(ino);
+            if checked.is_some_and(|entry| entry.is_current(meta.size, meta.mtime)) {
                 return Ok(Outcome::NotWorthIt);
             }
             let src = self.open_below(ino, None, OFlags::RDONLY)?;
@@ -1251,7 +1257,7 @@ impl Engine {
                 drop(src);
                 return Ok(self.later(ino, &mut state));
             }
-            (src, meta, node.version.load(Ordering::Relaxed))
+            (src, meta, checked, node.version.load(Ordering::Relaxed))
         };
         if Meta::of(&src)?.stamp() != meta.stamp() {
             return Ok(Outcome::Changed);
@@ -1259,16 +1265,22 @@ impl Engine {
         if !can_be_replaced(&src) {
             return Ok(Outcome::Skipped);
         }
+        let samples = policy::Samples::read(&src, meta.size)?;
+        let hash = samples.hash();
         let not_worth_it = || {
             let _state = node.state.lock().unwrap();
             if node.version.load(Ordering::Relaxed) != version {
                 return Ok(Outcome::Changed);
             }
-            self.list(ino, None, Some(Checked { size: meta.size, mtime: meta.mtime }));
+            self.list(ino, None, Some(Checked { size: meta.size, mtime: meta.mtime, hash }));
             Ok(Outcome::NotWorthIt)
         };
+        if checked.is_some_and(|entry| entry.hash == hash) {
+            // It was written again as it was
+            return not_worth_it();
+        }
         let limit = policy::limit(meta.size, meta.blocks * 512, self.options.min_saving);
-        if limit == 0 || !policy::looks_compressible(&src, meta.size, self.options.min_saving)? {
+        if limit == 0 || !samples.look_compressible(self.options.min_saving)? {
             return not_worth_it();
         }
 
@@ -1669,7 +1681,7 @@ impl Engine {
         let node = self.node(ino)?;
         let mut state = lock(&node)?;
         let before = self.below(ino, &state)?;
-        let checked = before.is_file() && self.is_checked(ino, &before);
+        let checked = self.checked(ino).filter(|entry| entry.is_current(before.size, before.mtime));
         let layout = self.layout(ino, &mut state, &before)?;
         self.change(
             ino,
@@ -1678,12 +1690,14 @@ impl Engine {
             |file| rfs::futimens(file, times),
         )?;
         // The content is the same, so the lists stay right
-        if checked || layout != Layout::Plain {
+        if checked.is_some() || layout != Layout::Plain {
             let after = self.below(ino, &state)?;
             state.known = Some(Known { stamp: after.stamp(), layout, seen: false });
             match layout {
                 Layout::Packed(_) => self.list_compressed(ino, &mut state)?,
-                Layout::Plain => self.list(ino, None, Some(Checked { size: after.size, mtime: after.mtime })),
+                Layout::Plain => {
+                    self.list(ino, None, checked.map(|entry| Checked { size: after.size, mtime: after.mtime, ..entry }));
+                }
             }
         }
         Ok(())
@@ -1760,7 +1774,7 @@ mod tests {
     }
 
     fn options() -> Options {
-        Options { level: 3, min_saving: 0.1, delay: Duration::from_secs(5), recheck: false }
+        Options { level: 3, min_saving: 0.3, delay: Duration::from_secs(5), recheck: false }
     }
 
     fn mount(dir: TempDir) -> Mount {
@@ -2508,14 +2522,55 @@ mod tests {
         assert_eq!(m.compress(ino), Outcome::Compressed);
     }
 
-    #[test]
-    fn change_while_it_is_checked_is_noticed() {
-        // The samples that `looks_compressible` takes can be compressed, all the rest cannot
+    /// The samples can be compressed, all the rest cannot.
+    fn looks_better_than_it_is() -> Vec<u8> {
         let (len, sample) = (5_000_000, 65536);
         let mut content = random(len);
         for i in 0..4 {
             content[i * ((len - sample) / 3)..][..sample].copy_from_slice(&text(sample));
         }
+        content
+    }
+
+    #[test]
+    fn same_content_again_is_not_tried_again() {
+        let mut m = new();
+        let content = looks_better_than_it_is();
+        let mut ino = m.put("file", &content);
+        // How many pieces were compressed to find out
+        let tried = |m: &Mount, ino| {
+            let mut pieces = 0;
+            let count = &mut || {
+                pieces += 1;
+                true
+            };
+            assert_eq!(m.engine.compress(ino, count).unwrap(), Outcome::NotWorthIt);
+            pieces
+        };
+        let rewrite = |m: &Mount, ino, content: &[u8]| {
+            m.engine.open(ino, true, true).unwrap();
+            m.engine.write(ino, content, 0).unwrap();
+            m.engine.close(ino, true).unwrap();
+        };
+        assert!(tried(&m, ino) > 0);
+        rewrite(&m, ino, &content);
+        assert_eq!(m.engine.waiting(), 1, "nobody looked yet whether it is the same");
+        assert_eq!(tried(&m, ino), 0);
+        rewrite(&m, ino, &content);
+        m = m.again();
+        ino = m.find("file");
+        assert_eq!(tried(&m, ino), 0, "the hash is saved, too");
+        m.get(ino);
+        assert_eq!(m.engine.waiting(), 0);
+        rewrite(&m, ino, &text(content.len()));
+        assert_eq!(m.compress(ino), Outcome::Compressed);
+        assert_eq!(m.list("checked"), Vec::<String>::new());
+    }
+
+    #[test]
+    fn change_while_it_is_checked_is_noticed() {
+        let content = looks_better_than_it_is();
+        let len = content.len();
         let m = new();
         let ino = m.put("unchanged", &content);
         let mut calls = 0;

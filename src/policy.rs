@@ -25,26 +25,52 @@ pub fn limit(size: u64, allocated: u64, min_saving: f64) -> u64 {
     (takes as f64 * (1.0 - min_saving)) as u64 / BLOCK * BLOCK
 }
 
-/// A quick guess from a few samples across the file
-pub fn looks_compressible(file: &File, size: u64, min_saving: f64) -> io::Result<bool> {
-    let mut zstd = Compressor::new(1)?;
-    let mut sample = vec![0; SAMPLE_LEN];
-    let mut out: Vec<u8> = Vec::with_capacity(compress_bound(SAMPLE_LEN));
-    let last = size.saturating_sub(SAMPLE_LEN as u64);
-    // Small files are read completely, larger ones from the start to the end in even steps
-    let step = (last / (SAMPLES - 1)).max(SAMPLE_LEN as u64);
-    let (mut before, mut after) = (0, 0);
-    for i in 0..SAMPLES {
-        let n = read_up_to(file, &mut sample, i * step)?;
-        if n == 0 {
-            break;
+/// A few pieces from across a file, to judge it without reading all of it
+pub struct Samples {
+    size: u64,
+    /// One after the other. Only the last one can be shorter than the others.
+    bytes: Vec<u8>,
+}
+
+impl Samples {
+    pub fn read(file: &File, size: u64) -> io::Result<Samples> {
+        let mut bytes = vec![0; SAMPLES as usize * SAMPLE_LEN];
+        let last = size.saturating_sub(SAMPLE_LEN as u64);
+        // Small files are read completely, larger ones from the start to the end in even steps
+        let step = (last / (SAMPLES - 1)).max(SAMPLE_LEN as u64);
+        let mut len = 0;
+        for i in 0..SAMPLES {
+            let n = read_up_to(file, &mut bytes[len..][..SAMPLE_LEN], i * step)?;
+            len += n;
+            if n < SAMPLE_LEN {
+                break;
+            }
         }
-        out.clear();
-        zstd.compress_to_buffer(&sample[..n], &mut out)?;
-        before += n;
-        after += out.len();
+        bytes.truncate(len);
+        Ok(Samples { size, bytes })
     }
-    Ok((after as f64) <= before as f64 * (1.0 - min_saving))
+
+    /// Files with the same hash get the same answer. This is FNV-1a, because it is saved and must
+    /// stay the same.
+    pub fn hash(&self) -> u64 {
+        let size = self.size.to_le_bytes();
+        size.iter().chain(&self.bytes).fold(0xcbf2_9ce4_8422_2325, |hash, byte| {
+            (hash ^ u64::from(*byte)).wrapping_mul(0x0100_0000_01b3)
+        })
+    }
+
+    /// A quick guess
+    pub fn look_compressible(&self, min_saving: f64) -> io::Result<bool> {
+        let mut zstd = Compressor::new(1)?;
+        let mut out: Vec<u8> = Vec::with_capacity(compress_bound(SAMPLE_LEN));
+        let mut after = 0;
+        for sample in self.bytes.chunks(SAMPLE_LEN) {
+            out.clear();
+            zstd.compress_to_buffer(sample, &mut out)?;
+            after += out.len();
+        }
+        Ok((after as f64) <= self.bytes.len() as f64 * (1.0 - min_saving))
+    }
 }
 
 #[cfg(test)]
@@ -64,8 +90,12 @@ mod tests {
         out
     }
 
+    fn samples(content: &[u8]) -> Samples {
+        Samples::read(&file(content), content.len() as u64).unwrap()
+    }
+
     fn looks(content: &[u8]) -> bool {
-        looks_compressible(&file(content), content.len() as u64, 0.1).unwrap()
+        samples(content).look_compressible(0.3).unwrap()
     }
 
     #[test]
@@ -81,8 +111,30 @@ mod tests {
     }
 
     #[test]
+    fn a_little_is_not_enough() {
+        // A quarter of it can be compressed to nearly nothing
+        let mut content = random(75_000);
+        content.extend(vec![0; 25_000]);
+        assert!(!looks(&content));
+        assert!(samples(&content).look_compressible(0.1).unwrap());
+    }
+
+    #[test]
+    fn hash_stays_the_same() {
+        // Calculated by another program: 8 bytes with the size, then the content
+        assert_eq!(samples(b"").hash(), 0xa8c7_f832_281a_39c5);
+        assert_eq!(samples(b"foobar").hash(), 0xb277_229a_2d9d_19f2);
+        let content = random(1_000_000);
+        assert_eq!(samples(&content).hash(), samples(&content).hash());
+        assert_ne!(samples(&content).hash(), samples(&content[..999_999]).hash());
+        let mut other = content.clone();
+        other[999_999] ^= 1;
+        assert_ne!(samples(&content).hash(), samples(&other).hash());
+    }
+
+    #[test]
     fn half_random_file_is_sampled_everywhere() {
-        let mut content = random(2_000_000);
+        let mut content = random(1_500_000);
         content.extend(b"some words again and again ".repeat(80_000));
         assert!(looks(&content));
     }
