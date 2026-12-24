@@ -338,9 +338,9 @@ impl Shared {
 
     /// How long the kernel may remember what it is told about a file
     fn ttl(&self, meta: &Meta) -> Duration {
-        if self.direct.load(Ordering::Relaxed) && gives_rights(meta) {
-            // It may have been open already, and lose them when somebody writes. The kernel is told when
-            // that one closes it, which can be a moment after the program was started again.
+        if gives_rights(meta) {
+            // When somebody writes, these rights are taken away below. The kernel is not told, or a
+            // moment too late, and would still start the program with them.
             return Duration::ZERO;
         }
         // Writing into mapped memory changes the time without the kernel or us noticing
