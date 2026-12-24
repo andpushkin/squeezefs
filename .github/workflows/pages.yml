@@ -41,8 +41,11 @@ jobs:
           GH_TOKEN: ${{ github.token }}
       - name: Install from it before anybody else does
         run: |
-          echo "deb [signed-by=$PWD/site/apt/squeezefs.gpg] file:$PWD/site/apt stable main" |
-            sudo tee /etc/apt/sources.list.d/squeezefs.list
+          # apt has a user of its own, who may not look into this folder
+          sudo cp -r site/apt /srv/apt
+          sudo cp site/apt/squeezefs.gpg /usr/share/keyrings/
+          sed 's|^URIs: .*|URIs: file:/srv/apt|' site/apt/squeezefs.sources |
+            sudo tee /etc/apt/sources.list.d/squeezefs.sources
           sudo apt-get update
           sudo apt-get install -y squeezefs
           apt-cache policy squeezefs
