@@ -3,7 +3,9 @@
 mod common;
 
 use std::fs::{self, File, OpenOptions};
+use std::io::Write;
 use std::os::fd::AsRawFd;
+use std::os::unix::fs::{FileExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, SystemTime};
@@ -11,10 +13,13 @@ use std::time::{Duration, SystemTime};
 use common::*;
 use rustix::fs::{XattrFlags, getxattr, setxattr};
 
-const PROGRAM: &str = env!("CARGO_BIN_EXE_squeezefs");
+/// Can be a copy of the program that has a capability.
+fn program() -> Command {
+    Command::new(std::env::var_os("SQUEEZEFS_TEST_PROGRAM").unwrap_or(env!("CARGO_BIN_EXE_squeezefs").into()))
+}
 
 fn run(args: &[&str], paths: &[&Path]) -> Output {
-    Command::new(PROGRAM).args(args).args(paths).output().unwrap()
+    program().args(args).args(paths).output().unwrap()
 }
 
 fn ok(output: Output) -> String {
@@ -64,7 +69,10 @@ struct Daemon {
 
 impl Daemon {
     fn start(args: &[&str], dir: &Path) -> Daemon {
-        let child = Command::new(PROGRAM).arg("--foreground").args(args).arg(dir).spawn().unwrap();
+        let child = program()
+            .arg("--foreground")
+            .args(write_cache().then_some("--write-cache"))
+            .args(args).arg(dir).spawn().unwrap();
         let daemon = Daemon { child, _mounted: Mounted(dir.to_owned()) };
         wait_until("mounted", || is_mounted(dir));
         daemon
@@ -123,7 +131,7 @@ fn sigterm_unmounts() {
 fn sigterm_right_after_mounting() {
     for _ in 0..30 {
         let dir = test_dir();
-        let mut child = Command::new(PROGRAM).arg("--foreground").arg(dir.path()).spawn().unwrap();
+        let mut child = program().arg("--foreground").arg(dir.path()).spawn().unwrap();
         while !is_mounted(dir.path()) {}
         let _mounted = Mounted(dir.path().to_owned());
         rustix::process::kill_process(rustix::process::Pid::from_child(&child), rustix::process::Signal::TERM).unwrap();
@@ -287,4 +295,98 @@ fn mapped_memory() {
     wait_until("closed", || compress().is_ok());
     assert!(is_compressed(&path));
     assert!(fs::read(&path).unwrap() == content);
+}
+
+/// Runs `work` while the daemon is stopped. Returns whether it could finish.
+fn works_without(daemon: &Daemon, work: impl FnOnce() + Send + 'static) -> bool {
+    let pid = daemon.child.id() as i32;
+    let signal = |signal| assert_eq!(unsafe { libc::kill(pid, signal) }, 0);
+    signal(libc::SIGSTOP);
+    let thread = std::thread::spawn(work);
+    let end = std::time::Instant::now() + Duration::from_secs(2);
+    while !thread.is_finished() && std::time::Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let finished = thread.is_finished();
+    signal(libc::SIGCONT);
+    thread.join().unwrap();
+    finished
+}
+
+fn can_be_direct() -> bool {
+    std::env::var_os("SQUEEZEFS_TEST_PROGRAM").is_some() || rustix::process::geteuid().is_root()
+}
+
+#[test]
+fn kernel_uses_plain_files_itself() {
+    let source = test_dir();
+    let daemon = Daemon::start(&["--delay=0", "--idle-threshold=100"], source.path());
+    let path = source.path().join("plain");
+    let noise = random(3 << 20);
+    let file = File::options().read(true).write(true).create(true).truncate(true).open(&path).unwrap();
+    let content = noise.clone();
+    // Before the first write the kernel asks once whether there are rights to take away
+    file.write_all_at(b"first", 0).unwrap();
+    let direct = works_without(&daemon, move || {
+        file.write_all_at(&content, 0).unwrap();
+        let mut back = vec![0; content.len()];
+        file.read_exact_at(&mut back, 0).unwrap();
+        assert!(back == content);
+    });
+    if can_be_direct() {
+        assert!(direct, "had to ask");
+    } else {
+        skip("passthrough needs root or a program with CAP_SYS_ADMIN");
+    }
+    assert_eq!(fs::metadata(&path).unwrap().len(), noise.len() as u64);
+    assert!(fs::read(&path).unwrap() == noise);
+
+    // What is written that way is noticed, and compressed when it is closed
+    let mut file = File::options().append(true).open(&path).unwrap();
+    file.write_all(&text(4 << 20)).unwrap();
+    assert_eq!(file.metadata().unwrap().len(), 7 << 20);
+    drop(file);
+    wait_until("compressed", || is_compressed(&path));
+    wait_until("the kernel knows", || fs::metadata(&path).unwrap().blocks() * 512 < 5 << 20);
+    let mut expected = noise;
+    expected.extend(text(4 << 20));
+    assert!(fs::read(&path).unwrap() == expected);
+}
+
+#[test]
+fn rights_go_when_others_write() {
+    if !rustix::process::geteuid().is_root() {
+        return skip("needs root");
+    }
+    let source = test_dir();
+    let _daemon = Daemon::start(&["--allow-other"], source.path());
+    let path = source.path().join("program");
+    // Somebody who may write to the file, but is neither the owner nor root
+    let as_other = |script: &str| {
+        let done = Command::new("setpriv")
+            .args(["--reuid=65534", "--regid=65534", "--clear-groups", "sh", "-c", script, "sh"])
+            // They may not be allowed to go through the folders above
+            .arg("program")
+            .current_dir(source.path())
+            .status()
+            .unwrap();
+        assert!(done.success(), "{script}");
+    };
+    let mode = || fs::metadata(&path).unwrap().permissions().mode() & 0o7777;
+    fs::set_permissions(source.path(), fs::Permissions::from_mode(0o755)).unwrap();
+    for script in [
+        "echo more >> \"$1\"",
+        ": > \"$1\"",
+        "truncate -s 10 \"$1\"",
+        "fallocate -l 100000 \"$1\"",
+        "dd if=/dev/zero of=\"$1\" bs=4096 count=3 conv=notrunc 2>/dev/null",
+    ] {
+        fs::write(&path, text(20_000)).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o6777)).unwrap();
+        if mode() != 0o6777 {
+            return skip("no permissions here");
+        }
+        as_other(script);
+        assert_eq!(mode(), 0o777, "{script}");
+    }
 }

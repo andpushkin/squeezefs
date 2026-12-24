@@ -412,6 +412,54 @@ pub fn copy_metadata(from: &File, to: &File) -> io::Result<()> {
     Ok(fs::futimens(to, &times)?)
 }
 
+/// Keeps everybody else from opening a file (a lease). They wait until it is dropped, so that
+/// must happen soon.
+pub struct Claim<'a>(Option<&'a File>);
+
+impl Claim<'_> {
+    /// None if somebody has the file open or mapped, here or in another process.
+    ///
+    /// If that cannot be found out, nobody has.
+    pub fn new(file: &File) -> Option<Claim<'_>> {
+        match set_lease(file, libc::F_WRLCK) {
+            Ok(()) => Some(Claim(Some(file))),
+            Err(Errno::AGAIN) => None,
+            Err(_) => Some(Claim(None)),
+        }
+    }
+}
+
+impl Drop for Claim<'_> {
+    fn drop(&mut self) {
+        if let Some(file) = self.0 {
+            let _ = set_lease(file, libc::F_UNLCK);
+        }
+    }
+}
+
+/// Whether `Claim` can find out who uses a file on this filesystem
+pub fn can_tell_use(file: &File) -> bool {
+    match set_lease(file, libc::F_WRLCK) {
+        Ok(()) => set_lease(file, libc::F_UNLCK).is_ok(),
+        Err(error) => error == Errno::AGAIN,
+    }
+}
+
+fn set_lease(file: &File, kind: libc::c_int) -> Result<(), Errno> {
+    /// Which signal tells us that somebody waits. The usual one would end the process.
+    const F_SETSIG: libc::c_int = 10;
+    let call = |command, value: libc::c_int| {
+        // SAFETY: both commands take a number
+        match unsafe { libc::fcntl(file.as_raw_fd(), command, value) } {
+            -1 => Err(Errno::from_io_error(&io::Error::last_os_error()).unwrap_or(Errno::IO)),
+            _ => Ok(()),
+        }
+    };
+    // Ignored if nobody asks for it
+    call(F_SETSIG, libc::SIGURG)?;
+    call(libc::F_SETLEASE, kind)
+}
+
 /// Whether the file has no flags that a copy would lose or that forbid replacing it
 pub fn can_be_replaced(file: &File) -> bool {
     let keep = IFlags::IMMUTABLE | IFlags::APPEND | IFlags::NOCOW;

@@ -2,9 +2,10 @@
 
 mod common;
 
+use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
-use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt, PermissionsExt, symlink};
+use std::os::unix::fs::{DirEntryExt, FileExt, MetadataExt, OpenOptionsExt, PermissionsExt, symlink};
 use std::path::Path;
 use std::time::{Duration, SystemTime};
 
@@ -401,4 +402,166 @@ fn mounted_over_itself() {
     let old = File::open(dirs[0].path().join("old")).unwrap();
     assert_eq!(squeezefs::format::logical_size(&old).unwrap(), Some(500_000));
     assert_eq!(fs::read(dirs[0].path().join("new")).unwrap(), b"new");
+}
+
+#[test]
+fn new_names_are_seen_after_looking_for_them() {
+    let m = Mount::new();
+    let missing = |name: &str| assert_eq!(fs::symlink_metadata(m.at(name)).unwrap_err().kind(), ErrorKind::NotFound);
+    let names = ["file", "folder", "moved", "folder/inside"];
+    for name in names {
+        missing(name);
+        missing(name);
+    }
+    fs::write(m.at("file"), "1").unwrap();
+    fs::create_dir(m.at("folder")).unwrap();
+    fs::write(m.at("folder/inside"), "2").unwrap();
+    assert_eq!(fs::read(m.at("file")).unwrap(), b"1");
+    assert_eq!(fs::read(m.at("folder/inside")).unwrap(), b"2");
+    fs::rename(m.at("file"), m.at("moved")).unwrap();
+    assert_eq!(fs::read(m.at("moved")).unwrap(), b"1");
+    missing("file");
+    fs::remove_file(m.at("moved")).unwrap();
+    missing("moved");
+    fs::write(m.at("moved"), "3").unwrap();
+    assert_eq!(fs::read(m.at("moved")).unwrap(), b"3");
+}
+
+#[test]
+fn copying() {
+    let m = Mount::new();
+    let (plain, squeezed) = (random(5_000_000), text(9_000_001));
+    fs::write(m.at("plain"), &plain).unwrap();
+    m.put_compressed("squeezed", &squeezed);
+    for (name, content) in [("plain", &plain), ("squeezed", &squeezed)] {
+        // Uses `copy_file_range`
+        assert_eq!(fs::copy(m.at(name), m.at("copy")).unwrap(), content.len() as u64);
+        assert!(fs::read(m.at("copy")).unwrap() == *content);
+    }
+
+    // Into the middle of a compressed file, and within one file
+    let to = File::options().read(true).write(true).open(m.at("squeezed")).unwrap();
+    let from = File::open(m.at("plain")).unwrap();
+    let copy = |from: &File, mut from_at: u64, mut to_at: u64, mut len: usize| {
+        while len > 0 {
+            let n = rustix::fs::copy_file_range(from, Some(&mut from_at), &to, Some(&mut to_at), len).unwrap();
+            assert!(n > 0);
+            len -= n;
+        }
+    };
+    let mut expected = squeezed.clone();
+    copy(&from, 100, 3_000_000, 1_000_000);
+    expected[3_000_000..4_000_000].copy_from_slice(&plain[100..1_000_100]);
+    copy(&to, 0, 6_000_000, 500_000);
+    expected.copy_within(0..500_000, 6_000_000);
+    assert!(fs::read(m.at("squeezed")).unwrap() == expected);
+}
+
+#[test]
+fn large_folder_with_metadata() {
+    let m = Mount::new();
+    let name = |i: usize| format!("{i}-{}", "x".repeat(i % 60));
+    for i in 0..1500 {
+        fs::write(m.at(&name(i)), vec![b'a'; i]).unwrap();
+    }
+    fs::create_dir(m.at("folder")).unwrap();
+    let check = |step: usize| {
+        let mut left: HashMap<_, _> = (0..1500).step_by(step).map(|i| (name(i), i as u64)).collect();
+        for entry in fs::read_dir(m.at("")).unwrap() {
+            let entry = entry.unwrap();
+            let metadata = entry.metadata().unwrap();
+            let name = entry.file_name().into_string().unwrap();
+            if name == "folder" {
+                assert!(metadata.is_dir() && entry.file_type().unwrap().is_dir());
+                continue;
+            }
+            assert_eq!(left.remove(&name), Some(metadata.len()), "{name}");
+            assert_eq!(metadata.ino(), entry.ino());
+        }
+        assert!(left.is_empty(), "{left:?}");
+    };
+    check(1);
+    check(1);
+    for i in (0..1500).filter(|i| i % 3 != 0) {
+        fs::remove_file(m.at(&name(i))).unwrap();
+    }
+    check(3);
+}
+
+#[test]
+fn writing_takes_rights_away() {
+    let m = Mount::new();
+    if rustix::process::geteuid().is_root() {
+        return skip("root keeps them");
+    }
+    let content = text(20_000);
+    let mode = || fs::metadata(m.at("program")).unwrap().permissions().mode() & 0o7777;
+    let ways: [fn(&File); 3] = [
+        |file| file.write_all_at(b"new", 5).unwrap(),
+        |file| file.set_len(50).unwrap(),
+        |file| file.write_all_at(b"more", 30_000).unwrap(),
+    ];
+    for way in ways {
+        fs::write(m.at("program"), &content).unwrap();
+        fs::set_permissions(m.at("program"), fs::Permissions::from_mode(0o6755)).unwrap();
+        if mode() != 0o6755 {
+            return skip("no permissions here");
+        }
+        way(&File::options().write(true).open(m.at("program")).unwrap());
+        assert_eq!(mode(), 0o755);
+    }
+}
+
+#[test]
+fn saved_space_is_seen_at_once() {
+    let m = Mount::new();
+    fs::write(m.at("a"), text(3_000_000)).unwrap();
+    File::open(m.at("a")).unwrap().sync_all().unwrap();
+    let blocks = || fs::metadata(m.at("a")).unwrap().blocks();
+    let before = blocks();
+    assert_eq!(m.compress("a"), Outcome::Compressed);
+    File::open(m.at("a")).unwrap().sync_all().unwrap();
+    wait_until("less space", || blocks() < before / 2);
+}
+
+#[test]
+fn several_handles_of_one_file() {
+    let m = Mount::new();
+    let mut content = text(3_000_000);
+    m.put_compressed("a", &content);
+    let open = |write: bool| File::options().read(true).write(write).open(m.at("a")).unwrap();
+    let check = |file: &File, content: &[u8]| {
+        let mut all = vec![0; content.len()];
+        file.read_exact_at(&mut all, 0).unwrap();
+        assert!(all == content);
+    };
+    // Compressed, then plain while the first is still open
+    let first = open(false);
+    check(&first, &content);
+    let second = open(true);
+    second.write_all_at(b"second", 1_000_000).unwrap();
+    content[1_000_000..1_000_006].copy_from_slice(b"second");
+    let third = open(true);
+    third.write_all_at(b"third", 2_000_000).unwrap();
+    content[2_000_000..2_000_005].copy_from_slice(b"third");
+    for file in [&first, &second, &third, &open(false)] {
+        check(file, &content);
+    }
+    drop((first, second));
+    let fourth = open(true);
+    fourth.write_all_at(b"fourth", 0).unwrap();
+    content[..6].copy_from_slice(b"fourth");
+    drop(third);
+    check(&fourth, &content);
+    assert_eq!(m.engine.compress(fourth.metadata().unwrap().ino(), &mut || true).unwrap(), Outcome::InUse);
+    drop(fourth);
+    // Plain from the beginning
+    let fifth = open(true);
+    let sixth = open(false);
+    fifth.write_all_at(b"fifth", 10).unwrap();
+    content[10..15].copy_from_slice(b"fifth");
+    check(&sixth, &content);
+    drop((fifth, sixth));
+    assert_eq!(m.compress("a"), Outcome::Compressed);
+    assert!(fs::read(m.at("a")).unwrap() == content);
 }

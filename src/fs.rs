@@ -6,6 +6,7 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ffi::OsStr;
+use std::fs::File;
 use std::io;
 use std::os::fd::{AsFd, OwnedFd};
 use std::path::Path;
@@ -25,14 +26,14 @@ use rustix::fs as rfs;
 use crate::direct::{self, DirectFile};
 use crate::engine::{Creation, Direct, Engine, Entry, Opened, Outcome, Owner, quickly};
 use crate::helpers::Slow;
-use crate::lower::{Meta, Time};
+use crate::lower::{Meta, Time, can_tell_use};
 use crate::pace::Pace;
 
 /// How long the kernel may remember names and metadata. Only we change them, and the kernel
 /// knows about nearly all of that. This is for what somebody else did against the advice.
 const TTL: Duration = Duration::from_secs(60);
 /// Where several names mean the same, the kernel does not know that a change of one is one of all.
-const TTL_IGNORING_CASE: Duration = Duration::from_secs(1);
+const TTL_SHORT: Duration = Duration::from_secs(1);
 
 /// All handles of a file are the same to us, see `engine`.
 const FILE: FileHandle = FileHandle(0);
@@ -105,7 +106,10 @@ struct Shared {
     remember_missing: bool,
     /// Closing a file below can fail
     flush: bool,
-    root: bool,
+    /// Who we are
+    user: u32,
+    /// Whether `Claim` works in the source
+    can_tell_use: OnceLock<bool>,
 }
 
 pub struct Squeeze(Arc<Shared>);
@@ -126,10 +130,11 @@ pub fn mount(
         next_folder: AtomicU64::new(1),
         direct: AtomicBool::new(direct::is_allowed()),
         write_cache: wishes.write_cache,
-        ttl: if ignores_case { TTL_IGNORING_CASE } else { TTL },
+        ttl: if ignores_case { TTL_SHORT } else { TTL },
         remember_missing: !ignores_case,
         flush: engine.lower().closing_can_fail(),
-        root: rustix::process::geteuid().is_root(),
+        user: rustix::process::geteuid().as_raw(),
+        can_tell_use: OnceLock::new(),
         engine,
     });
     let config = mount_config(source, wishes.allow_other);
@@ -289,16 +294,31 @@ impl Shared {
         self.pace.answered(bytes);
     }
 
-    fn direct(&self, file: &std::fs::File) -> Option<Direct> {
+    /// Hands a file that was just opened to the kernel, if that is possible.
+    fn direct(&self, file: &File) -> Option<Direct> {
         if !self.direct.load(Ordering::Relaxed) {
             return None;
         }
-        // The kernel does not tell us when such a file is written. The filesystem below takes the
-        // rights of a program away then, but not if we are root. So not if others can write to it.
-        if self.root && Meta::of(file).ok()?.mode & 0o6022 != 0 {
+        let meta = Meta::of(file).ok()?;
+        let unsuitable = if self.user == 0 {
+            // The kernel does not tell us when such a file is written. The filesystem below takes the
+            // rights of a program away then, but not if we are root. So not if others can write to it.
+            meta.mode & 0o6022 != 0
+        } else {
+            // Only the owner can find out whether it is still used, see below
+            meta.uid != self.user
+        };
+        if unsuitable {
             return None;
         }
-        match DirectFile::new(&self.link.get()?.device, file) {
+        // A program can close a file and still have it mapped into memory. We hear nothing of that
+        // if the kernel uses the file itself, so the filesystem below must be able to tell.
+        let direct = if *self.can_tell_use.get_or_init(|| can_tell_use(file)) {
+            DirectFile::new(&self.link.get()?.device, file)
+        } else {
+            Err(io::ErrorKind::Unsupported.into())
+        };
+        match direct {
             Ok(file) => Some(Arc::new(file)),
             Err(error) => {
                 log::info!("the kernel cannot use the files itself: {error}");
@@ -306,6 +326,13 @@ impl Shared {
                 None
             }
         }
+    }
+
+    /// How long the kernel may remember what it is told about a file
+    fn ttl(&self, meta: &Meta) -> Duration {
+        // Writing into mapped memory changes the time without the kernel or us noticing
+        let is_old = || SystemTime::now().duration_since(system_time(meta.mtime)).is_ok_and(|age| age > self.ttl);
+        if self.direct.load(Ordering::Relaxed) && meta.is_file() && !is_old() { TTL_SHORT } else { self.ttl }
     }
 
     fn open_flags(&self, opened: &Opened) -> FopenFlags {
@@ -327,14 +354,14 @@ impl Shared {
     fn reply_entry(&self, reply: ReplyEntry, result: io::Result<(u64, Meta)>) {
         match result {
             // Numbers are never used again, so the generation is always the same
-            Ok((ino, meta)) => reply.entry(&self.ttl, &attr(ino, &meta), Generation(0)),
+            Ok((ino, meta)) => reply.entry(&self.ttl(&meta), &attr(ino, &meta), Generation(0)),
             Err(error) => reply.error(code(error)),
         }
     }
 
     fn reply_attr(&self, reply: ReplyAttr, ino: u64, result: io::Result<Meta>) {
         match result {
-            Ok(meta) => reply.attr(&self.ttl, &attr(ino, &meta)),
+            Ok(meta) => reply.attr(&self.ttl(&meta), &attr(ino, &meta)),
             Err(error) => reply.error(code(error)),
         }
     }
@@ -384,15 +411,16 @@ impl Filesystem for Squeeze {
         if wish(InitFlags::FUSE_DO_READDIRPLUS) {
             wish(InitFlags::FUSE_READDIRPLUS_AUTO);
         }
+        // Over another layer we could not find out whether a file is still mapped into memory
+        let direct = self.0.direct.load(Ordering::Relaxed) && !self.0.engine.lower().is_layer();
         // The kernel can do only one of these
-        let direct = self.0.direct.load(Ordering::Relaxed) && wish(InitFlags::FUSE_PASSTHROUGH);
+        let direct = direct && wish(InitFlags::FUSE_PASSTHROUGH);
         if !direct && self.0.write_cache {
             wish(InitFlags::FUSE_WRITEBACK_CACHE);
         }
         self.0.direct.store(direct, Ordering::Relaxed);
         if direct {
-            // Over a filesystem that is itself a layer we are the second one
-            let _ = config.set_max_stack_depth(if self.0.engine.lower().is_layer() { 2 } else { 1 });
+            let _ = config.set_max_stack_depth(1);
         }
         Ok(())
     }
@@ -437,7 +465,7 @@ impl Filesystem for Squeeze {
         kill_suid_gid: bool,
         reply: ReplyAttr,
     ) {
-        let drop_rights = kill_suid_gid && self.0.root;
+        let drop_rights = kill_suid_gid && self.0.user == 0;
         let change = move |engine: &Engine| {
             if let Some(size) = changes.size {
                 engine.truncate(ino.0, size)?;
@@ -585,7 +613,7 @@ impl Filesystem for Squeeze {
     }
 
     fn open(&self, _req: &Request, ino: INodeNo, flags: OpenFlags, kill_suid_gid: bool, reply: ReplyOpen) {
-        let drop_rights = kill_suid_gid && self.0.root;
+        let drop_rights = kill_suid_gid && self.0.user == 0;
         let (shared, by) = (self.0.clone(), self.0.clone());
         self.0.answer(
             Kind::Metadata,
@@ -641,15 +669,15 @@ impl Filesystem for Squeeze {
             move |engine| engine.create_with(parent.0, &name, how, owner(by), &|file| helper.direct(file)),
             move |result| match result {
                 Ok((ino, meta, opened)) => {
-                    let (flags, attr) = (shared.open_flags(&opened), attr(ino, &meta));
+                    let (flags, ttl, attr) = (shared.open_flags(&opened), shared.ttl(&meta), attr(ino, &meta));
                     match &opened.direct {
                         Some(direct) => {
                             // SAFETY: the number belongs to this session and is not closed here
                             let backing = unsafe { reply.wrap_backing(direct_id(direct)) };
-                            reply.created_passthrough(&shared.ttl, &attr, Generation(0), FILE, flags, &backing);
+                            reply.created_passthrough(&ttl, &attr, Generation(0), FILE, flags, &backing);
                             let _ = backing.into_raw();
                         }
-                        None => reply.created(&shared.ttl, &attr, Generation(0), FILE, flags),
+                        None => reply.created(&ttl, &attr, Generation(0), FILE, flags),
                     }
                 }
                 Err(error) => reply.error(code(error)),
@@ -703,7 +731,7 @@ impl Filesystem for Squeeze {
         _lock_owner: Option<LockOwner>,
         reply: ReplyWrite,
     ) {
-        let drop_rights = self.0.root && write_flags.contains(WriteFlags::FUSE_WRITE_KILL_SUIDGID);
+        let drop_rights = self.0.user == 0 && write_flags.contains(WriteFlags::FUSE_WRITE_KILL_SUIDGID);
         let write = move |engine: &Engine, data: &[u8]| {
             if drop_rights {
                 engine.drop_rights(ino.0)?;
@@ -837,8 +865,8 @@ impl Filesystem for Squeeze {
                     let Some((_, of, name)) = place(&entries, at) else { break };
                     match found {
                         Some((ino, meta)) => {
-                            let attr = attr(ino, &meta);
-                            full = full || reply.add(at + 1, name, &after.ttl, &attr, Generation(0));
+                            let (ttl, attr) = (after.ttl(&meta), attr(ino, &meta));
+                            full = full || reply.add(at + 1, name, &ttl, &attr, Generation(0));
                             if full {
                                 // The kernel never hears of it
                                 after.engine.forget(ino, 1);
@@ -966,7 +994,7 @@ impl Filesystem for Squeeze {
         reply: ReplyEmpty,
     ) {
         let mode = rfs::FallocateFlags::from_bits_retain(mode.bits() as u32);
-        let drop_rights = self.0.root && !by_root(req);
+        let drop_rights = self.0.user == 0 && !by_root(req);
         let work = move |engine: &Engine| {
             engine.allocate(ino.0, offset, length, mode)?;
             if drop_rights { engine.drop_rights(ino.0) } else { Ok(()) }
@@ -987,7 +1015,7 @@ impl Filesystem for Squeeze {
         _flags: CopyFileRangeFlags,
         reply: ReplyCopyFileRange,
     ) {
-        let drop_rights = self.0.root && !by_root(req);
+        let drop_rights = self.0.user == 0 && !by_root(req);
         let work = move |engine: &Engine| {
             if drop_rights {
                 engine.drop_rights(to.0)?;

@@ -20,6 +20,11 @@ pub fn test_dir() -> TempDir {
     }
 }
 
+/// Whether to run the tests with `--write-cache`
+pub fn write_cache() -> bool {
+    std::env::var_os("SQUEEZEFS_TEST_WRITE_CACHE").is_some()
+}
+
 /// A mounted squeezefs
 pub struct Mount {
     pub engine: Arc<Engine>,
@@ -57,7 +62,8 @@ impl Mount {
             lower.is_ok()
         });
         let engine = Arc::new(Engine::new(lower.unwrap(), options));
-        let session = mount(engine.clone(), source, mountpoint, &Wishes::default()).unwrap().spawn().unwrap();
+        let wishes = Wishes { write_cache: write_cache(), ..Wishes::default() };
+        let session = mount(engine.clone(), source, mountpoint, &wishes).unwrap().spawn().unwrap();
         Mount {
             engine,
             session: Some(session),

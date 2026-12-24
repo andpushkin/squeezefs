@@ -6,7 +6,11 @@
 #
 # Run as a normal user. sudo is used to mount images, which are files in a temporary directory.
 # If it needs a password without a terminal, set SUDO="sudo -A" and SUDO_ASKPASS.
-# With AS_ROOT=1 the tests themselves run as root too.
+#
+# Other ways to run them:
+#   AS_ROOT=1            the tests themselves run as root, so the kernel uses plain files itself
+#   WITH_CAPABILITY=1    the same as a normal user, with a program that has CAP_SYS_ADMIN
+#   SQUEEZEFS_TEST_WRITE_CACHE=1    with --write-cache
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -28,6 +32,14 @@ trap cleanup EXIT
 
 mapfile -t tests < <(cargo test --no-run 2>&1 | sed -n 's/^ *Executable .*(\(.*\))$/\1/p')
 [ ${#tests[@]} -gt 0 ] || { echo "the tests do not build, see: cargo test --no-run"; exit 1; }
+
+settings=()
+[ -z "${SQUEEZEFS_TEST_WRITE_CACHE:-}" ] || settings+=(SQUEEZEFS_TEST_WRITE_CACHE=1)
+if [ -n "${WITH_CAPABILITY:-}" ]; then
+    cp target/debug/squeezefs "$work/squeezefs"
+    "${sudo[@]}" setcap cap_sys_admin+p "$work/squeezefs"
+    settings+=("SQUEEZEFS_TEST_PROGRAM=$work/squeezefs")
+fi
 
 # Mounts filesystem $1 at $2
 prepare() {
@@ -59,7 +71,7 @@ run() {
     local fs=$1 failed=0 as=()
     [ -z "${AS_ROOT:-}" ] || as=("${sudo[@]}" env "SQUEEZEFS_STRESS_SECONDS=${SQUEEZEFS_STRESS_SECONDS:-5}")
     for test in "${tests[@]}"; do
-        "${as[@]}" env "SQUEEZEFS_TEST_DIR=$work/$fs" timeout 300 "$test" --nocapture || failed=1
+        "${as[@]}" env "${settings[@]}" "SQUEEZEFS_TEST_DIR=$work/$fs" timeout 300 "$test" --nocapture || failed=1
     done >"$work/$fs.log" 2>&1
     return $failed
 }

@@ -27,7 +27,7 @@ use rustix::io::{Errno, ReadWriteFlags};
 use crate::format::{self, HEADER_LEN, Packed, Reader};
 use crate::helpers::Helpers;
 use crate::index::{Checked, Compressed, Index};
-use crate::lower::{HIDDEN, Lower, Meta, Stamp, Temp, can_be_replaced, copy_metadata, parent};
+use crate::lower::{Claim, HIDDEN, Lower, Meta, Stamp, Temp, can_be_replaced, copy_metadata, parent};
 use crate::policy;
 use crate::queue::Queue;
 use crate::tree::{Id, ROOT, Tree};
@@ -95,6 +95,10 @@ impl Backing {
             Data::Plain(file) => file,
             Data::Packed(reader) => reader.file(),
         }
+    }
+
+    fn plain(file: File) -> Backing {
+        Backing { data: Data::Plain(file), read: true, write: false }
     }
 
     fn packed(reader: Reader) -> Backing {
@@ -430,24 +434,30 @@ impl Engine {
     }
 
     /// Puts the temporary file in the place of the file, unless that changed.
-    fn swap(&self, ino: u64, temp: &mut Temp, expected: Stamp) -> io::Result<()> {
+    ///
+    /// With `unused`, the open file, only if nobody else uses it, otherwise fails with `EAGAIN`.
+    fn swap(&self, ino: u64, temp: &mut Temp, expected: Stamp, unused: Option<&File>) -> io::Result<()> {
         let tree = self.tree.write().unwrap();
         let path = tree.path(ino).ok_or(Errno::NOENT)?;
         let meta = self.lower.stat(&path)?;
         if meta.nlink > 1 {
             return Err(Errno::MLINK.into());
         }
+        // Now that we have the tree, no thread that has it can wait for the claim to end
+        let claim = unused.map(|file| Claim::new(file).ok_or(Errno::AGAIN)).transpose()?;
         if meta.stamp() != expected {
             return Err(stale());
         }
-        self.lower.swap_in(temp, &path)
+        let result = self.lower.swap_in(temp, &path);
+        drop(claim);
+        result
     }
 
     /// Gives the file the content of the temporary file, whatever it takes.
     fn install(&self, ino: u64, mut temp: Temp, old: &File, meta: &Meta) -> io::Result<File> {
         let swapped = copy_metadata(old, &temp.file)
             .and_then(|()| temp.file.sync_all())
-            .and_then(|()| self.swap(ino, &mut temp, meta.stamp()));
+            .and_then(|()| self.swap(ino, &mut temp, meta.stamp(), None));
         match swapped {
             Ok(()) => {
                 // A program may sync the file and rely on it being there after a crash
@@ -705,7 +715,7 @@ impl Engine {
         }
         state.backing = None;
         state.direct = None;
-        self.enqueue(ino, state);
+        self.enqueue(ino, state, self.delay_after(state.rewrites));
     }
 
     fn backing(&self, ino: u64) -> io::Result<Arc<Backing>> {
@@ -862,7 +872,16 @@ impl Engine {
         self.queue.len()
     }
 
-    fn enqueue(&self, ino: u64, state: &mut State) {
+    /// Nobody will tell us when a file is not used any more that was not opened here, or is only
+    /// mapped into memory. So look again after some time.
+    fn later(&self, ino: u64, state: &mut State) -> Outcome {
+        if state.opens == 0 {
+            self.enqueue(ino, state, (self.delay_after(state.rewrites) * 10).max(Duration::from_secs(1)));
+        }
+        Outcome::InUse
+    }
+
+    fn enqueue(&self, ino: u64, state: &mut State, delay: Duration) {
         let Ok(meta) = self.below(ino, state) else { return };
         if !meta.is_file()
             || meta.size <= policy::SMALL
@@ -874,7 +893,7 @@ impl Engine {
         }
         // It must keep its path while it waits, even if the kernel forgets it
         self.tree.read().unwrap().pin(ino);
-        if !self.queue.push(ino, Instant::now() + self.delay_after(state.rewrites)) {
+        if !self.queue.push(ino, Instant::now() + delay) {
             self.unpin(ino);
         }
     }
@@ -913,6 +932,10 @@ impl Engine {
                 return Ok(Outcome::NotWorthIt);
             }
             let src = self.open_below(ino, None, OFlags::RDONLY)?;
+            if Claim::new(&src).is_none() {
+                drop(src);
+                return Ok(self.later(ino, &mut state));
+            }
             (src, meta, node.version.load(Ordering::Relaxed))
         };
         if Meta::of(&src)?.stamp() != meta.stamp() {
@@ -960,18 +983,19 @@ impl Engine {
             return Ok(Outcome::InUse);
         }
         copy_metadata(&src, &temp.file)?;
-        match self.swap(ino, &mut temp, meta.stamp()) {
-            Ok(()) => {}
-            Err(error) if is(&error, &[Errno::STALE, Errno::NOENT, Errno::MLINK]) => {
-                return Ok(Outcome::Changed);
-            }
-            Err(error) => return Err(error),
+        // It may have been opened for reading meanwhile. Nobody else may use the file below, and
+        // that means also not we ourselves a second time.
+        let is_open = state.backing.take().is_some();
+        if let Err(error) = self.swap(ino, &mut temp, meta.stamp(), Some(&src)) {
+            state.backing = is_open.then(|| Arc::new(Backing::plain(src)));
+            return match error {
+                error if error.kind() == io::ErrorKind::WouldBlock => Ok(self.later(ino, &mut state)),
+                error if is(&error, &[Errno::STALE, Errno::NOENT, Errno::MLINK]) => Ok(Outcome::Changed),
+                error => Err(error),
+            };
         }
         state.known = None;
-        if state.backing.is_some() {
-            // Opened for reading meanwhile
-            state.backing = Some(Arc::new(Backing::packed(reader)));
-        }
+        state.backing = is_open.then(|| Arc::new(Backing::packed(reader)));
         self.list_compressed(ino, &mut state)?;
         drop(state);
         if let Some(tell) = self.swapped.get() {
@@ -2063,6 +2087,43 @@ mod tests {
             true
         };
         assert_eq!(m.engine.compress(ino, change_in_last_call).unwrap(), Outcome::Changed);
+        assert_eq!(m.compress(ino), Outcome::Compressed);
+    }
+
+    #[test]
+    fn files_that_others_use_are_left_alone() {
+        let m = new();
+        let mut content = text(500_000);
+        let ino = m.put("file", &content);
+        let path = m.dir.path().join("file");
+        if !crate::lower::can_tell_use(&File::open(&path).unwrap()) {
+            skip("no leases here");
+            return;
+        }
+        // Like the kernel does it for mapped files, or a program from before mounting
+        for write in [false, true] {
+            let other = File::options().read(true).write(write).open(&path).unwrap();
+            assert_eq!(m.compress(ino), Outcome::InUse);
+            assert_eq!(m.engine.waiting(), 1, "tried again later");
+            if write {
+                other.write_all_at(b"HELLO", 100).unwrap();
+                content[100..105].copy_from_slice(b"HELLO");
+            }
+        }
+        assert_eq!(m.compress(ino), Outcome::Compressed);
+        assert!(m.get(ino) == content);
+
+        // Opened while it is being compressed
+        let ino = m.put("late", &content);
+        let mut other = None;
+        let outcome = m.engine.compress(ino, &mut || {
+            other.get_or_insert_with(|| File::open(m.dir.path().join("late")).unwrap());
+            true
+        });
+        assert_eq!(outcome.unwrap(), Outcome::InUse);
+        assert_eq!(m.engine.waiting(), 1);
+        assert!(!m.is_compressed("late"));
+        drop(other);
         assert_eq!(m.compress(ino), Outcome::Compressed);
     }
 
