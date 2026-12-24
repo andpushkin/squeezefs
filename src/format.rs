@@ -188,7 +188,7 @@ impl Reader {
         let mut offsets = Vec::with_capacity(chunks as usize + 1);
         let mut end = 0u64;
         let mut unpacked = 0u64;
-        for frame in tail[8..footer].chunks_exact(8) {
+        for frame in tail[8..footer].as_chunks::<8>().0 {
             end += u64::from(u32::from_le_bytes(frame[..4].try_into().unwrap()));
             unpacked += u64::from(u32::from_le_bytes(frame[4..].try_into().unwrap()));
             offsets.push(end);

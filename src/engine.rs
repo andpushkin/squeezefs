@@ -416,6 +416,7 @@ impl Engine {
     }
 
     /// Forgets the lists of a folder and removes its hidden folder.
+    #[allow(clippy::readonly_write_lock)] // Nobody may use the lists or the folder meanwhile
     pub fn remove_lists(&self, folder: u64) {
         let tree = self.tree.write().unwrap();
         if let (Some(node), Some(path)) = (tree.get(folder), tree.path(folder)) {
@@ -648,6 +649,7 @@ impl Engine {
     // Replacing files
 
     /// A temporary file next to this file
+    #[allow(clippy::readonly_write_lock)] // Nobody may remove the hidden folder meanwhile
     fn temp(&self, ino: u64) -> io::Result<Temp<'_>> {
         let tree = self.tree.write().unwrap();
         let path = tree.path(ino);

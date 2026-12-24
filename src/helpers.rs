@@ -174,7 +174,9 @@ mod tests {
         let gate = Arc::new(std::sync::Barrier::new(3));
         for _ in 0..3 {
             let gate = gate.clone();
-            helpers.run(move || drop(gate.wait()));
+            helpers.run(move || {
+                gate.wait();
+            });
         }
         let all_idle = || {
             while helpers.shared.state.lock().unwrap().idle.len() < 3 {
