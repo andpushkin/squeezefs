@@ -31,7 +31,7 @@ cleanup() {
 trap cleanup EXIT
 "${sudo[@]}" true
 
-mapfile -t tests < <(cargo test --no-run 2>&1 | sed -n 's/^ *Executable .*(\(.*\))$/\1/p')
+mapfile -t tests < <(cargo --color never test --no-run 2>&1 | sed -n 's/^ *Executable .*(\(.*\))$/\1/p')
 [ ${#tests[@]} -gt 0 ] || { echo "the tests do not build, see: cargo test --no-run"; exit 1; }
 
 settings=()
