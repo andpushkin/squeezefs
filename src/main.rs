@@ -11,7 +11,6 @@ use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
 use rustix::stdio::{dup2_stderr, dup2_stdin, dup2_stdout};
 use squeezefs::engine::{Engine, Options};
 use squeezefs::fs::{Wishes, mount as mount_engine};
-use squeezefs::lower::Lower;
 use squeezefs::worker::Worker;
 use squeezefs::{crew, logging, tools};
 
@@ -188,7 +187,7 @@ fn mount(source: &Path, args: &Mount, flags: Vec<MountOption>) -> io::Result<()>
         recheck: args.recheck,
         threads: crew::processors(),
     };
-    let engine = Arc::new(Engine::new(Lower::open(&source)?, options));
+    let engine = Arc::new(Engine::new(tools::open_source(&source)?, options));
     let read_only = flags.contains(&MountOption::RO);
     let wishes = Wishes {
         allow_other: args.allow_other,

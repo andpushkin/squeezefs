@@ -7,7 +7,8 @@ use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::time::Duration;
+use std::thread::sleep;
+use std::time::{Duration, Instant};
 
 use rustix::fs::{FileType, XattrFlags, getxattr, setxattr};
 use rustix::io::Errno;
@@ -26,6 +27,33 @@ fn number(path: &Path, name: &str) -> Option<u64> {
 
 pub fn is_mounted(path: &Path) -> bool {
     number(path, QUEUE).is_some()
+}
+
+/// Whether a mounted squeezefs shows the files of this directory, here or somewhere else
+fn is_source(path: &Path) -> bool {
+    let mounts = fs::read_to_string("/proc/self/mounts").unwrap_or_default();
+    // Written like that by the kernel
+    let written = path.display().to_string().replace('\\', "\\134").replace(' ', "\\040");
+    mounts.lines().any(|line| {
+        let mut fields = line.split(' ');
+        fields.next() == Some(&written) && fields.nth(1) == Some("fuse.squeezefs")
+    })
+}
+
+/// Opens a source directory. One that was just unmounted is still in use until its squeezefs has
+/// saved the lists, so this waits for it.
+pub fn open_source(source: &Path) -> io::Result<Lower> {
+    let end = Instant::now() + Duration::from_secs(30);
+    loop {
+        match Lower::open(source) {
+            Err(error)
+                if error.kind() == io::ErrorKind::ResourceBusy && !is_source(source) && Instant::now() < end =>
+            {
+                sleep(Duration::from_millis(20));
+            }
+            result => return result,
+        }
+    }
 }
 
 fn need_mount(path: &Path) -> io::Result<()> {
@@ -156,7 +184,7 @@ pub fn decompress(path: &Path) -> io::Result<bool> {
     }
     let threads = crew::processors();
     let options = Options { level: 1, min_saving: 0.0, delay: Duration::ZERO, recheck: true, threads };
-    let engine = Engine::new(Lower::open(path)?, options);
+    let engine = Engine::new(open_source(path)?, options);
     let [done, failed] = [const { AtomicU64::new(0) }; 2];
     decompress_folder(&engine, ROOT, path, &done, &failed)?;
     println!("Decompressed {}", files(done.into_inner()));
