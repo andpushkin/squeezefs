@@ -69,7 +69,7 @@ struct Mount {
     #[arg(long)]
     recheck: bool,
     /// Options as in /etc/fstab: those above with `_` for `-` and without `--`, and ro, noatime,
-    /// nosuid, nodev, noexec
+    /// noexec, suid, dev
     #[arg(short = 'o', value_name = "OPTIONS", value_delimiter = ',')]
     options: Vec<String>,
     /// Stay in the foreground

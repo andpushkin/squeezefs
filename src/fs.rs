@@ -109,6 +109,8 @@ struct Shared {
     /// Whether the kernel may use plain files itself
     direct: AtomicBool,
     write_cache: bool,
+    /// Programs can run with the rights of their owner
+    suid: bool,
     ttl: Duration,
     /// The kernel can remember that a name does not exist
     remember_missing: bool,
@@ -139,6 +141,7 @@ pub fn mount(
         next_folder: AtomicU64::new(1),
         direct: AtomicBool::new(direct::is_allowed()),
         write_cache: wishes.write_cache,
+        suid: wishes.flags.contains(&MountOption::Suid),
         ttl: if ignores_case { TTL_SHORT } else { TTL },
         remember_missing: !ignores_case,
         flush: engine.lower().closing_can_fail(),
@@ -421,11 +424,16 @@ impl Filesystem for Squeeze {
     fn init(&mut self, _req: &Request, config: &mut KernelConfig) -> io::Result<()> {
         // Works without them too
         let mut wish = |capability| config.add_capabilities(capability).is_ok();
-        wish(InitFlags::FUSE_ATOMIC_O_TRUNC);
         wish(InitFlags::FUSE_PARALLEL_DIROPS);
         wish(InitFlags::FUSE_CACHE_SYMLINKS);
-        // The kernel need not ask before each write whether there are rights to take away
-        wish(InitFlags::FUSE_HANDLE_KILLPRIV_V2);
+        // We take the rights of a program away when somebody writes to it or empties it, so the kernel
+        // need not ask about them before each write. But then it does not know that they are gone, and
+        // could start the program with them just after a write. So it does all that itself where these
+        // rights count, which they usually do not.
+        if !self.0.suid {
+            wish(InitFlags::FUSE_HANDLE_KILLPRIV_V2);
+            wish(InitFlags::FUSE_ATOMIC_O_TRUNC);
+        }
         if wish(InitFlags::FUSE_DO_READDIRPLUS) {
             wish(InitFlags::FUSE_READDIRPLUS_AUTO);
         }

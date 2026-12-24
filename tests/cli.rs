@@ -3,7 +3,7 @@
 mod common;
 
 use std::fs::{self, File, OpenOptions};
-use std::io::{BufRead, BufReader, ErrorKind, Write};
+use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{FileExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -458,23 +458,7 @@ fn files_that_others_can_write_are_direct_too() {
     if set.is_err() || mode() != 0o777 || std::os::unix::fs::chown(&path, Some(1000), Some(1000)).is_err() {
         return skip("no permissions here");
     }
-    let daemon = Daemon::start(&["--allow-other", "-o", "suid"], source.path());
-    let user = || {
-        let output = as_other(source.path(), "./cat /proc/self/status").output().unwrap();
-        let status = String::from_utf8(output.stdout).unwrap();
-        let ids = status.lines().find_map(|line| line.strip_prefix("Uid:")).unwrap();
-        ids.split_whitespace().nth(1).unwrap().to_string()
-    };
-
-    // Has it open while it gets the right to run as its owner
-    let mut other = as_other(source.path(), "exec 3>>cat; echo open; read -r line; echo evil >&3; exec 3>&-; echo done")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()
-        .unwrap();
-    let (mut to, from) = (other.stdin.take().unwrap(), other.stdout.take().unwrap());
-    let mut lines = BufReader::new(from).lines();
-    assert_eq!(lines.next().unwrap().unwrap(), "open");
+    let daemon = Daemon::start(&["--allow-other"], source.path());
     let file = File::options().append(true).open(&path).unwrap();
     let mut same = file.try_clone().unwrap();
     same.write_all(b"first").unwrap();
@@ -482,16 +466,43 @@ fn files_that_others_can_write_are_direct_too() {
     if can_be_direct {
         assert!(direct, "had to ask");
     }
-    // Old, so that the kernel may remember its attributes for long
-    file.set_modified(SystemTime::now() - Duration::from_secs(1000)).unwrap();
-    drop(file);
-    fs::set_permissions(&path, fs::Permissions::from_mode(0o6777)).unwrap();
-    assert_eq!(mode(), 0o6777);
-    writeln!(to, "write").unwrap();
-    assert_eq!(lines.next().unwrap().unwrap(), "done");
-    assert!(other.wait().unwrap().success());
-    assert_eq!(user(), "65534", "runs with the rights of the owner after somebody else wrote to it");
-    assert_eq!(mode(), 0o777);
+    drop((file, daemon));
+
+    let _daemon = Daemon::start(&["--allow-other", "-o", "suid"], source.path());
+    let effective = |status: &str| {
+        let ids = status.lines().find_map(|line| line.strip_prefix("Uid:")).unwrap();
+        ids.split_whitespace().nth(1).unwrap().to_string()
+    };
+    let user = || {
+        let output = as_other(source.path(), "./cat /proc/self/status").output().unwrap();
+        effective(&String::from_utf8(output.stdout).unwrap())
+    };
+
+    // Several times, because the kernel must learn of it between closing and starting
+    for _ in 0..20 {
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o777)).unwrap();
+        // Has it open while it gets the right to run as its owner
+        let script = "exec 3>>cat; echo open; read -r line; echo evil >&3; exec 3>&-; exec ./cat /proc/self/status";
+        let mut other =
+            as_other(source.path(), script).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+        let (mut to, from) = (other.stdin.take().unwrap(), other.stdout.take().unwrap());
+        let mut from = BufReader::new(from);
+        let mut answer = String::new();
+        from.read_line(&mut answer).unwrap();
+        assert_eq!(answer, "open\n");
+        // Old, so that the kernel may remember its attributes for long
+        let old = SystemTime::now() - Duration::from_secs(1000);
+        File::open(&path).unwrap().set_modified(old).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o6777)).unwrap();
+        assert_eq!(mode(), 0o6777);
+        writeln!(to, "write").unwrap();
+        let mut status = String::new();
+        from.read_to_string(&mut status).unwrap();
+        assert!(other.wait().unwrap().success());
+        let by = effective(&status);
+        assert_eq!(by, "65534", "runs with the rights of the owner after somebody else wrote to it");
+        assert_eq!(mode(), 0o777);
+    }
     fs::set_permissions(&path, fs::Permissions::from_mode(0o6777)).unwrap();
     assert_eq!(user(), "1000", "the test does not notice anything otherwise");
 }
@@ -502,23 +513,26 @@ fn rights_go_when_others_write() {
         return skip("needs root");
     }
     let source = test_dir();
-    let _daemon = Daemon::start(&["--allow-other"], source.path());
     let path = source.path().join("program");
     let mode = || fs::metadata(&path).unwrap().permissions().mode() & 0o7777;
     fs::set_permissions(source.path(), fs::Permissions::from_mode(0o755)).unwrap();
-    for script in [
-        "echo more >> program",
-        ": > program",
-        "truncate -s 10 program",
-        "fallocate -l 100000 program",
-        "dd if=/dev/zero of=program bs=4096 count=3 conv=notrunc 2>/dev/null",
-    ] {
-        fs::write(&path, text(20_000)).unwrap();
-        let set = fs::set_permissions(&path, fs::Permissions::from_mode(0o6777));
-        if set.is_err() || mode() != 0o6777 {
-            return skip("no permissions here");
+    // We take them away, or the kernel does
+    for options in ["nosuid", "suid"] {
+        let _daemon = Daemon::start(&["--allow-other", "-o", options], source.path());
+        for script in [
+            "echo more >> program",
+            ": > program",
+            "truncate -s 10 program",
+            "fallocate -l 100000 program",
+            "dd if=/dev/zero of=program bs=4096 count=3 conv=notrunc 2>/dev/null",
+        ] {
+            fs::write(&path, text(20_000)).unwrap();
+            let set = fs::set_permissions(&path, fs::Permissions::from_mode(0o6777));
+            if set.is_err() || mode() != 0o6777 {
+                return skip("no permissions here");
+            }
+            assert!(as_other(source.path(), script).status().unwrap().success(), "{options}: {script}");
+            assert_eq!(mode(), 0o777, "{options}: {script}");
         }
-        assert!(as_other(source.path(), script).status().unwrap().success(), "{script}");
-        assert_eq!(mode(), 0o777, "{script}");
     }
 }

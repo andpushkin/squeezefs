@@ -92,7 +92,8 @@ sudo mount /home/me/data
 | `allow_other` | needed: without it only root can enter the folder. Who may do what is still up to the permissions of the files |
 | `nofail` | the computer also starts if this folder cannot be mounted |
 | `level=9`, `min_saving=20`, `delay=60`, … | all options from above, with `_` instead of `-` |
-| `ro`, `noatime`, `nosuid`, `nodev`, `noexec` | as for any filesystem. With `ro` nothing is compressed |
+| `ro`, `noatime`, `noexec` | as for any filesystem. With `ro` nothing is compressed |
+| `suid`, `dev` | allow set-user-ID programs and device files. Without these options they have no effect here. With `suid` writing is slower |
 
 - To show the files somewhere else, write that folder second. If the first is on
   another disk, wait for it:
