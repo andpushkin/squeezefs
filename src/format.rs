@@ -39,6 +39,8 @@ const AHEAD: usize = 8;
 const MOST_EARLY: usize = 64;
 /// So many pieces must be left for a thread before it is started. It needs time to get ready.
 const SHARE: usize = 4;
+/// The same for unpacking, which is several times faster
+const SHARE_UNPACK: usize = 8;
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Packed {
@@ -462,7 +464,7 @@ impl Drop for Reader {
 
 /// Writes the original content to the empty file `dst`. Pieces of zeros become holes.
 pub fn unpack(reader: &Reader, dst: &File, crew: &Crew) -> io::Result<()> {
-    crew.each(reader.chunks(), SHARE, &mut || true, &|index| {
+    crew.each(reader.chunks(), SHARE_UNPACK, &mut || true, &|index| {
         let plain = reader.unpack_chunk(index)?;
         if plain.iter().any(|b| *b != 0) {
             dst.write_all_at(&plain, index as u64 * CHUNK as u64)?;
@@ -479,7 +481,7 @@ pub fn same_content(
     crew: &Crew,
     go_on: &mut (dyn FnMut() -> bool + Send),
 ) -> io::Result<bool> {
-    let same = crew.each(reader.chunks(), SHARE, go_on, &|index| {
+    let same = crew.each(reader.chunks(), SHARE_UNPACK, go_on, &|index| {
         let mut plain = vec![0; reader.chunk_len(index)];
         let n = read_up_to(src, &mut plain, index as u64 * CHUNK as u64)?;
         Ok(reader.unpack_chunk(index)? == plain[..n])
