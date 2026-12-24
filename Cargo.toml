@@ -1,0 +1,23 @@
+[package]
+name = "squeezefs"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "FUSE layer over any directory that compresses closed files while the CPU is idle"
+
+[dependencies]
+clap = { version = "4", features = ["derive"] }
+fuser = "0.23"
+libc = "0.2"
+log = "0.4"
+rustix = { version = "1", features = ["fs", "process", "thread"] }
+zstd = "0.14"
+
+[dev-dependencies]
+tempfile = "3"
+
+[profile.dev.package."*"]
+opt-level = 2
+
+[profile.release]
+lto = "thin"
