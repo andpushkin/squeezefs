@@ -112,6 +112,9 @@ impl Backing {
 /// Lets the kernel read and write a plain file without asking us. Kept as long as the file is open.
 pub type Direct = Arc<dyn Any + Send + Sync>;
 
+/// The kernel reads that much at once
+const SMALL_TO_READ: u64 = 128 << 10;
+
 /// What a program gets when it opens a file
 pub struct Opened {
     /// All handles of a file have the same, or all have none
@@ -903,8 +906,10 @@ impl Engine {
     ) -> Opened {
         let backing = state.backing.as_deref();
         if state.opens == 0 {
+            // To only read a small file, the preparation takes longer than it saves
+            let small = state.known.is_some_and(|known| known.stamp.size <= SMALL_TO_READ);
             state.direct = match backing.map(|backing| &backing.data) {
-                Some(Data::Plain(file)) => direct(file),
+                Some(Data::Plain(file)) if write || !small => direct(file),
                 _ => None,
             };
         }
@@ -2187,6 +2192,13 @@ mod tests {
         m.engine.close(ino, true).unwrap();
         assert_eq!(open_direct(&m, ino, true), (true, 1));
         m.engine.close(ino, true).unwrap();
+
+        let small = m.put("small", &text(50_000));
+        assert_eq!(open_direct(&m, small, false), (false, 0), "takes longer than it saves");
+        assert_eq!(open_direct(&m, small, true), (false, 0));
+        m.engine.close(small, false).unwrap();
+        m.engine.close(small, true).unwrap();
+        assert_eq!(open_direct(&m, small, true), (true, 1));
     }
 
     #[test]

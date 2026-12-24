@@ -44,7 +44,7 @@ pub struct Meta {
 pub struct Stamp {
     dev: u64,
     ino: u64,
-    size: u64,
+    pub size: u64,
     mtime: Time,
     ctime: Time,
 }

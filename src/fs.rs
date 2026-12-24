@@ -68,6 +68,8 @@ impl Default for Wishes {
 #[derive(Clone, Copy)]
 enum Kind {
     Metadata,
+    /// Reading a folder, in which many files are looked up. In bytes that is what they fill.
+    Folder,
     Read,
     Write,
     /// Never done by the thread that takes the requests
@@ -79,6 +81,8 @@ impl Kind {
     fn expected(self, bytes: usize) -> Duration {
         match self {
             Kind::Metadata => Duration::from_micros(300),
+            // 10 µs for a file
+            Kind::Folder => Duration::from_micros(500) + Duration::from_nanos(50) * bytes as u32,
             _ => Duration::from_micros(500) + Duration::from_nanos(12) * bytes as u32,
         }
     }
@@ -94,7 +98,9 @@ struct Shared {
     engine: Arc<Engine>,
     link: OnceLock<Link>,
     pace: Pace,
-    slow: [Slow; 3],
+    slow: [Slow; 4],
+    /// How many requests were answered at once, and how many by helpers
+    count: [AtomicU64; 2],
     /// What programs that read a folder saw at the beginning
     folders: Mutex<HashMap<u64, Arc<Vec<Entry>>>>,
     next_folder: AtomicU64,
@@ -126,6 +132,7 @@ pub fn mount(
         link: OnceLock::new(),
         pace: Pace::default(),
         slow: Default::default(),
+        count: Default::default(),
         folders: Mutex::default(),
         next_folder: AtomicU64::new(1),
         direct: AtomicBool::new(direct::is_allowed()),
@@ -278,9 +285,11 @@ impl Shared {
             if !would_wait(&result) {
                 slow.took(start.elapsed(), kind.expected(bytes));
                 reply(result);
+                self.count[0].fetch_add(1, Ordering::Relaxed);
                 return self.pace.answered(bytes);
             }
         }
+        self.count[1].fetch_add(1, Ordering::Relaxed);
         let shared = self.clone();
         self.engine.helpers().run(move || {
             let start = Instant::now();
@@ -428,6 +437,8 @@ impl Filesystem for Squeeze {
     fn destroy(&self) {
         self.0.engine.helpers().finish();
         self.0.engine.save_all_lists();
+        let [quick, slow] = &self.0.count;
+        log::debug!("answered {quick:?} requests at once, {slow:?} with helpers");
     }
 
     fn lookup(&self, _req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEntry) {
@@ -752,6 +763,7 @@ impl Filesystem for Squeeze {
             if !would_wait(&result) {
                 slow.took(start.elapsed(), kind.expected(bytes));
                 reply(result);
+                self.0.count[0].fetch_add(1, Ordering::Relaxed);
                 return self.0.pace.answered(bytes);
             }
         }
@@ -801,8 +813,8 @@ impl Filesystem for Squeeze {
     fn readdir(&self, _req: &Request, ino: INodeNo, fh: FileHandle, offset: u64, mut reply: ReplyDirectory) {
         let shared = self.0.clone();
         self.0.answer(
-            Kind::Metadata,
-            0,
+            Kind::Folder,
+            reply.remaining_capacity(),
             move |engine| Ok((shared.folder(engine, ino.0, fh.0, offset == 0)?, engine.parent(ino.0))),
             move |result| {
                 let (entries, parent) = match result {
@@ -835,8 +847,8 @@ impl Filesystem for Squeeze {
         let (shared, after) = (self.0.clone(), self.0.clone());
         let room = reply.remaining_capacity();
         self.0.answer(
-            Kind::Metadata,
-            0,
+            Kind::Folder,
+            room,
             move |engine| {
                 let entries = shared.folder(engine, ino.0, fh.0, offset == 0)?;
                 // As many as there is room for. One that cannot be looked up is listed all the same.

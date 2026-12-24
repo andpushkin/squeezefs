@@ -109,24 +109,30 @@ const STAYS_SLOW: Duration = Duration::from_millis(50);
 /// Remembers whether a kind of work was slow a short while ago
 #[derive(Default)]
 pub struct Slow {
-    /// Microseconds since `START`
+    /// Microseconds since the first use of any
     until: AtomicU64,
+    last: AtomicU64,
 }
 
-static START: LazyLock<Instant> = LazyLock::new(Instant::now);
+fn now() -> u64 {
+    static START: LazyLock<Instant> = LazyLock::new(Instant::now);
+    // Never 0, which means never
+    START.elapsed().as_micros() as u64 + STAYS_SLOW.as_micros() as u64
+}
 
 impl Slow {
-    fn now() -> u64 {
-        START.elapsed().as_micros() as u64
-    }
-
     pub fn is_slow(&self) -> bool {
-        self.until.load(Ordering::Relaxed) > Slow::now()
+        let until = self.until.load(Ordering::Relaxed);
+        until != 0 && now() < until
     }
 
     pub fn took(&self, time: Duration, expected: Duration) {
         if time > expected {
-            self.until.store(Slow::now() + STAYS_SLOW.as_micros() as u64, Ordering::Relaxed);
+            // Once can be a coincidence, like another program that got the processor
+            let (now, stays) = (now(), STAYS_SLOW.as_micros() as u64);
+            if now - self.last.swap(now, Ordering::Relaxed) < stays {
+                self.until.store(now + stays, Ordering::Relaxed);
+            }
         }
     }
 }
@@ -196,10 +202,16 @@ mod tests {
         let slow = Slow::default();
         let expected = Duration::from_millis(1);
         slow.took(expected, expected);
-        assert!(!slow.is_slow());
+        slow.took(expected * 2, expected);
+        assert!(!slow.is_slow(), "can be a coincidence");
+        slow.took(expected, expected);
         slow.took(expected * 2, expected);
         assert!(slow.is_slow());
-        std::thread::sleep(STAYS_SLOW + Duration::from_millis(5));
+        slow.took(expected, expected);
+        assert!(slow.is_slow());
+        std::thread::sleep(STAYS_SLOW * 2);
         assert!(!slow.is_slow());
+        slow.took(expected * 2, expected);
+        assert!(!slow.is_slow(), "long ago");
     }
 }
