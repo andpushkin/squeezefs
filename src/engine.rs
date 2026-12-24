@@ -1879,14 +1879,24 @@ mod tests {
         }
 
         fn compress(&self, ino: u64) -> Outcome {
+            self.compress_in_pieces(ino).0
+        }
+
+        /// Also tells how many pieces it took
+        fn compress_in_pieces(&self, ino: u64) -> (Outcome, usize) {
             // Another test that starts a program right now holds copies of our open files until exec
             for _ in 0..20 {
-                match self.engine.compress(ino, &mut || true).unwrap() {
+                let mut pieces = 0;
+                let count = &mut || {
+                    pieces += 1;
+                    true
+                };
+                match self.engine.compress(ino, count).unwrap() {
                     Outcome::InUse => std::thread::sleep(Duration::from_millis(5)),
-                    outcome => return outcome,
+                    outcome => return (outcome, pieces),
                 }
             }
-            Outcome::InUse
+            (Outcome::InUse, 0)
         }
 
         fn is_compressed(&self, name: &str) -> bool {
@@ -2567,12 +2577,8 @@ mod tests {
         let mut ino = m.put("file", &content);
         // How many pieces were compressed to find out
         let tried = |m: &Mount, ino| {
-            let mut pieces = 0;
-            let count = &mut || {
-                pieces += 1;
-                true
-            };
-            assert_eq!(m.engine.compress(ino, count).unwrap(), Outcome::NotWorthIt);
+            let (outcome, pieces) = m.compress_in_pieces(ino);
+            assert_eq!(outcome, Outcome::NotWorthIt);
             pieces
         };
         let rewrite = |m: &Mount, ino, content: &[u8]| {
