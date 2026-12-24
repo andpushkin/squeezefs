@@ -73,12 +73,17 @@ prepare() {
 run() {
     local fs=$1 failed=0 as=()
     [ -z "${AS_ROOT:-}" ] || as=("${sudo[@]}" env "SQUEEZEFS_STRESS_SECONDS=${SQUEEZEFS_STRESS_SECONDS:-5}")
-    for test in "${tests[@]}"; do
-        "${as[@]}" env "${settings[@]}" "SQUEEZEFS_TEST_DIR=$work/$fs" timeout 300 "$test" --nocapture || failed=1
-        # These fill the disk, so they run after the others and one at a time
-        "${as[@]}" env "${settings[@]}" "SQUEEZEFS_TEST_DIR=$work/$fs" timeout 300 \
-            "$test" --ignored --nocapture --test-threads=1 || failed=1
-    done >"$work/$fs.log" 2>&1
+    as+=(env "${settings[@]}" "SQUEEZEFS_TEST_DIR=$work/$fs" timeout 300)
+    {
+        for test in "${tests[@]}"; do
+            "${as[@]}" "$test" --nocapture || failed=1
+        done
+        # These fill the disk, so they run after all others and one at a time. Afterwards a small btrfs
+        # may have no room left for its own data, and then turns itself to read-only.
+        for test in "${tests[@]}"; do
+            "${as[@]}" "$test" --ignored --nocapture --test-threads=1 || failed=1
+        done
+    } >"$work/$fs.log" 2>&1
     return $failed
 }
 
