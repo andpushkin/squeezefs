@@ -216,6 +216,15 @@ impl Engine {
         }
     }
 
+    /// Forgets the lists of a folder and removes its hidden folder.
+    pub fn remove_lists(&self, folder: u64) {
+        let tree = self.tree.write().unwrap();
+        if let (Some(node), Some(path)) = (tree.get(folder), tree.path(folder)) {
+            *node.lists.lock().unwrap() = None;
+            self.lower.remove_hidden(&path);
+        }
+    }
+
     // What a file is
 
     /// The metadata of the file below
@@ -401,6 +410,18 @@ impl Engine {
         state.backing = Reader::open(packed)?.map(|reader| Arc::new(Backing::packed(reader)));
         state.known = None;
         self.list_compressed(ino, state)
+    }
+
+    /// Turns a file that nobody has open back into a plain file. Returns whether it was compressed.
+    ///
+    /// For leaving squeezefs. What a program wrote is what remains, even if that looks compressed.
+    pub fn unpack(&self, ino: u64) -> io::Result<bool> {
+        let node = self.node(ino)?;
+        let mut state = node.state.lock().unwrap();
+        let before = state.rewrites;
+        let result = self.make_plain(ino, &node, &mut state, false);
+        state.backing = None;
+        result.map(|()| state.rewrites != before)
     }
 
     fn list_compressed(&self, ino: u64, state: &mut State) -> io::Result<()> {

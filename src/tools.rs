@@ -1,0 +1,170 @@
+//! The commands besides mounting.
+
+use std::collections::HashSet;
+use std::fs::{self, Metadata};
+use std::io;
+use std::os::unix::fs::MetadataExt;
+use std::path::Path;
+use std::time::Duration;
+
+use rustix::fs::{FileType, XattrFlags, getxattr, setxattr};
+use rustix::io::Errno;
+
+use crate::engine::{Engine, Options};
+use crate::fs::{COMPRESS, QUEUE, STORED};
+use crate::lower::Lower;
+use crate::tree::ROOT;
+
+fn number(path: &Path, name: &str) -> Option<u64> {
+    let mut buf = [0; 32];
+    let len = getxattr(path, name, &mut buf).ok()?;
+    std::str::from_utf8(&buf[..len]).ok()?.parse().ok()
+}
+
+pub fn is_mounted(path: &Path) -> bool {
+    number(path, QUEUE).is_some()
+}
+
+fn need_mount(path: &Path) -> io::Result<()> {
+    fs::symlink_metadata(path)?;
+    match is_mounted(path) {
+        true => Ok(()),
+        false => Err(io::Error::other("is not in a mounted squeezefs")),
+    }
+}
+
+/// Calls `visit` for each regular file, once for files with several names.
+fn each_file(path: &Path, visit: &mut dyn FnMut(&Path, &Metadata)) -> io::Result<()> {
+    let device = fs::symlink_metadata(path)?.dev();
+    let mut seen = HashSet::new();
+    let mut left = vec![path.to_owned()];
+    while let Some(path) = left.pop() {
+        let meta = match fs::symlink_metadata(&path) {
+            Ok(meta) => meta,
+            // Deleted meanwhile
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error),
+        };
+        if meta.dev() != device {
+            continue;
+        }
+        if meta.is_dir() {
+            match fs::read_dir(&path) {
+                Ok(entries) => {
+                    for entry in entries {
+                        left.push(entry?.path());
+                    }
+                }
+                Err(error) => eprintln!("squeezefs: {}: {error}", path.display()),
+            }
+        } else if meta.is_file() && (meta.nlink() == 1 || seen.insert(meta.ino())) {
+            visit(&path, &meta);
+        }
+    }
+    Ok(())
+}
+
+fn size(bytes: u64) -> String {
+    let mut value = bytes as f64;
+    for unit in ["B", "kB", "MB", "GB"] {
+        if value < 999.95 {
+            return if unit == "B" { format!("{bytes} B") } else { format!("{value:.1} {unit}") };
+        }
+        value /= 1000.0;
+    }
+    format!("{value:.1} TB")
+}
+
+fn files(count: u64) -> String {
+    format!("{count} file{}", if count == 1 { "" } else { "s" })
+}
+
+pub fn status(path: &Path) -> io::Result<()> {
+    need_mount(path)?;
+    let (mut count, mut total, mut packed, mut packed_total, mut packed_stored) = (0, 0, 0, 0, 0);
+    each_file(path, &mut |path, meta| {
+        count += 1;
+        total += meta.len();
+        if let Some(stored) = number(path, STORED) {
+            packed += 1;
+            packed_total += meta.len();
+            packed_stored += stored;
+        }
+    })?;
+    let stored = total - packed_total + packed_stored;
+    let saved = if total == 0 { 0.0 } else { 100.0 * (1.0 - stored as f64 / total as f64) };
+    println!(
+        "{}: {}, {}, stored in {} ({saved:.0}% saved)",
+        path.display(),
+        files(count),
+        size(total),
+        size(stored)
+    );
+    println!("Compressed: {}, {} in {}", files(packed), size(packed_total), size(packed_stored));
+    println!("Waiting: {}", files(number(path, QUEUE).unwrap_or(0)));
+    Ok(())
+}
+
+/// Compresses all files that are worth it, now. Returns false if one could not be done.
+pub fn compress(path: &Path) -> io::Result<bool> {
+    need_mount(path)?;
+    let (mut count, mut packed, mut in_use, mut failed) = (0, 0, 0, 0);
+    each_file(path, &mut |path, _| {
+        count += 1;
+        if number(path, STORED).is_some() {
+            return;
+        }
+        match setxattr(path, COMPRESS, b"", XattrFlags::empty()) {
+            Ok(()) => packed += u64::from(number(path, STORED).is_some()),
+            Err(Errno::BUSY) => in_use += 1,
+            Err(error) => {
+                eprintln!("squeezefs: {}: {error}", path.display());
+                failed += 1;
+            }
+        }
+    })?;
+    let mut line = format!("Compressed {packed} of {}", files(count));
+    if in_use > 0 {
+        line += &format!(", {in_use} in use");
+    }
+    println!("{line}");
+    Ok(failed == 0)
+}
+
+/// Turns a source directory back into plain files. Returns false if one could not be done.
+pub fn decompress(path: &Path) -> io::Result<bool> {
+    if is_mounted(path) {
+        return Err(io::Error::other("is mounted, unmount it first"));
+    }
+    let options = Options { level: 1, min_saving: 0.0, delay: Duration::ZERO };
+    let engine = Engine::new(Lower::open(path)?, options);
+    let (mut done, mut failed) = (0, 0);
+    decompress_folder(&engine, ROOT, path, &mut done, &mut failed)?;
+    println!("Decompressed {}", files(done));
+    Ok(failed == 0)
+}
+
+fn decompress_folder(engine: &Engine, folder: u64, path: &Path, done: &mut u64, failed: &mut u64) -> io::Result<()> {
+    let before = *failed;
+    for (_, kind, name) in engine.entries(folder)? {
+        let path = path.join(&name);
+        let mut decompress = || {
+            let (ino, _) = engine.lookup(folder, &name)?;
+            let result = match kind {
+                FileType::Directory => decompress_folder(engine, ino, &path, done, failed),
+                FileType::RegularFile => engine.unpack(ino).map(|unpacked| *done += u64::from(unpacked)),
+                _ => Ok(()),
+            };
+            engine.forget(ino, 1);
+            result
+        };
+        if let Err(error) = decompress() {
+            eprintln!("squeezefs: {}: {error}", path.display());
+            *failed += 1;
+        }
+    }
+    if *failed == before {
+        engine.remove_lists(folder);
+    }
+    Ok(())
+}

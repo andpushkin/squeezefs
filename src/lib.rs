@@ -3,9 +3,11 @@ pub mod format;
 pub mod fs;
 pub mod idle;
 pub mod index;
+pub mod logging;
 pub mod lower;
 pub mod policy;
 pub mod queue;
+pub mod tools;
 pub mod tree;
 pub mod worker;
 
