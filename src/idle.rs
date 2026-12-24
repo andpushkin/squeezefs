@@ -1,0 +1,174 @@
+//! Finds out whether other programs leave the CPU idle.
+
+use std::thread::sleep;
+use std::time::{Duration, Instant};
+
+use rustix::time::{ClockId, clock_gettime};
+
+/// How long the load is measured
+const PERIOD: Duration = Duration::from_secs(1);
+/// `/proc/stat` counts in hundredths of a second on every architecture
+const TICKS_PER_SECOND: f64 = 100.0;
+
+/// CPU time of all processors since boot
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CpuTimes {
+    pub busy: u64,
+    pub total: u64,
+}
+
+impl CpuTimes {
+    /// Reads the text of `/proc/stat`.
+    pub fn parse(stat: &str) -> Option<CpuTimes> {
+        let line = stat.lines().find_map(|line| line.strip_prefix("cpu "))?;
+        // user nice system idle iowait irq softirq steal; guest time is part of user
+        let fields: Vec<u64> =
+            line.split_whitespace().take(8).map(|n| n.parse().ok()).collect::<Option<_>>()?;
+        let total = fields.iter().sum();
+        let idle: u64 = fields.iter().skip(3).take(2).sum();
+        Some(CpuTimes { busy: total - idle, total })
+    }
+
+    pub fn now() -> Option<CpuTimes> {
+        CpuTimes::parse(&std::fs::read_to_string("/proc/stat").ok()?)
+    }
+}
+
+/// The share of all processors that others used between two moments, from 0 to 1
+pub fn load(before: CpuTimes, after: CpuTimes, own_ticks: f64) -> f64 {
+    let total = after.total.saturating_sub(before.total) as f64;
+    if total == 0.0 {
+        return 1.0;
+    }
+    let busy = after.busy.saturating_sub(before.busy) as f64;
+    ((busy - own_ticks) / total).clamp(0.0, 1.0)
+}
+
+#[derive(Clone, Copy)]
+struct Sample {
+    at: Instant,
+    cpu: Option<CpuTimes>,
+    own_ticks: f64,
+}
+
+impl Sample {
+    fn now() -> Sample {
+        let own = clock_gettime(ClockId::ThreadCPUTime);
+        let own = own.tv_sec as f64 + own.tv_nsec as f64 / 1e9;
+        Sample { at: Instant::now(), cpu: CpuTimes::now(), own_ticks: own * TICKS_PER_SECOND }
+    }
+
+    fn load_since(self, before: Sample) -> f64 {
+        match (before.cpu, self.cpu) {
+            (Some(a), Some(b)) => load(a, b, self.own_ticks - before.own_ticks),
+            // Without /proc/stat only the low priority of the worker protects others
+            _ => 0.0,
+        }
+    }
+}
+
+/// Lets one thread work only while the rest of the machine is idle
+pub struct Gate {
+    threshold: f64,
+    last: Sample,
+}
+
+impl Gate {
+    /// `threshold` is the share of all processors that others may use. 1 and more never waits.
+    pub fn new(threshold: f64) -> Gate {
+        Gate { threshold, last: Sample::now() }
+    }
+
+    /// Returns true once the machine is idle, false if `stop` says so first.
+    pub fn wait_idle(&mut self, stop: &dyn Fn() -> bool) -> bool {
+        while self.threshold < 1.0 {
+            self.last = Sample::now();
+            while self.last.at.elapsed() < PERIOD {
+                if stop() {
+                    return false;
+                }
+                sleep(PERIOD / 10);
+            }
+            let now = Sample::now();
+            let load = now.load_since(self.last);
+            self.last = now;
+            if load < self.threshold {
+                break;
+            }
+        }
+        !stop()
+    }
+
+    /// For use between short pieces of work. Waits if the machine became busy.
+    pub fn pause_if_busy(&mut self, stop: &dyn Fn() -> bool) -> bool {
+        if self.threshold < 1.0 && self.last.at.elapsed() >= PERIOD {
+            let now = Sample::now();
+            let load = now.load_since(self.last);
+            self.last = now;
+            if load >= self.threshold {
+                return self.wait_idle(stop);
+            }
+        }
+        !stop()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const BEFORE: &str = "cpu  1000 10 200 5000 300 5 5 80 0 0\ncpu0 1 2 3 4 5 6 7 8 9 10\n";
+    //  +100 user, +20 system, +60 idle, +20 iowait
+    const AFTER: &str = "cpu  1100 10 220 5060 320 5 5 80 0 0\ncpu0 1 2 3 4 5 6 7 8 9 10\n";
+
+    fn times(text: &str) -> CpuTimes {
+        CpuTimes::parse(text).unwrap()
+    }
+
+    #[test]
+    fn parses_proc_stat() {
+        assert_eq!(times(BEFORE), CpuTimes { busy: 1300, total: 6600 });
+        assert_eq!(CpuTimes::parse("intr 5\n"), None);
+        assert_eq!(CpuTimes::parse("cpu  1 2 x\n"), None);
+    }
+
+    #[test]
+    fn reads_this_machine() {
+        assert!(CpuTimes::now().unwrap().total > 0);
+    }
+
+    #[test]
+    fn waiting_for_disk_is_idle() {
+        assert_eq!(load(times(BEFORE), times(AFTER), 0.0), 0.6);
+    }
+
+    #[test]
+    fn own_use_is_not_load() {
+        assert_eq!(load(times(BEFORE), times(AFTER), 100.0), 0.1);
+        // Clocks tick differently, it must not go below zero
+        assert_eq!(load(times(BEFORE), times(AFTER), 130.0), 0.0);
+    }
+
+    #[test]
+    fn no_time_passed_is_busy() {
+        assert_eq!(load(times(BEFORE), times(BEFORE), 0.0), 1.0);
+    }
+
+    #[test]
+    fn full_threshold_never_waits() {
+        let start = Instant::now();
+        let mut gate = Gate::new(1.0);
+        assert!(gate.wait_idle(&|| false));
+        assert!(gate.pause_if_busy(&|| false));
+        assert!(start.elapsed() < Duration::from_millis(500));
+    }
+
+    #[test]
+    fn waiting_can_be_stopped() {
+        let start = Instant::now();
+        // Load is never below 0
+        let mut gate = Gate::new(0.0);
+        assert!(!gate.wait_idle(&|| start.elapsed() > Duration::from_millis(300)));
+        assert!(start.elapsed() < Duration::from_secs(2));
+    }
+}
