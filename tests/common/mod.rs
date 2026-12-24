@@ -52,6 +52,7 @@ impl Mount {
     }
 
     fn on(source: &Path, mountpoint: &Path, delay: Duration, dirs: Vec<TempDir>) -> Mount {
+        requests_get_their_own_pages();
         let options = Options { level: 3, min_saving: 0.1, delay, recheck: false };
         let mut lower = Lower::open(source);
         // Another test that starts fusermount3 right now holds a copy of the lock until exec
@@ -114,6 +115,20 @@ impl Drop for Mount {
     fn drop(&mut self) {
         drop(self.session.take());
     }
+}
+
+/// Must be called before mounting in a process that has other mounts, like that of the tests.
+///
+/// fuser forks to start fusermount3. The kernel may be writing a request for another mount into
+/// its buffer at that moment. If the first page of the buffer also holds data of the allocator,
+/// a write to that data gives us a copy of the page, and the request ends up in the old one,
+/// which only the child has then. The request is never answered. Large blocks that are mapped
+/// have pages of their own, but by default the allocator stops mapping them after the first
+/// was freed. The program itself has one mount and does not fork while it answers.
+fn requests_get_their_own_pages() {
+    #[cfg(target_env = "gnu")]
+    // SAFETY: only changes a setting of the allocator, which locks it itself
+    assert_eq!(unsafe { libc::mallopt(libc::M_MMAP_THRESHOLD, 1 << 20) }, 1);
 }
 
 pub fn text(len: usize) -> Vec<u8> {
