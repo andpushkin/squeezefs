@@ -112,13 +112,15 @@ fn mount(source: &Path, args: &Mount) -> io::Result<()> {
     };
     let engine = Arc::new(Engine::new(Lower::open(&source)?, options));
     let config = mount_config(&source, args.allow_other);
+    // One that comes right after mounting must unmount too
+    let signals = hold_signals();
     let mut session = fuser::Session::new(Squeeze::new(engine.clone()), &mountpoint, &config)?;
 
     if !args.foreground {
         // From here on the mount answers, so the command can return
         go_to_background()?;
     }
-    unmount_on_signals(session.unmount_callable())?;
+    unmount_on_signals(signals, session.unmount_callable())?;
     let worker = Worker::start(engine.clone(), f64::from(args.idle_threshold) / 100.0)?;
     let result = session.run();
     drop(worker);
@@ -145,10 +147,10 @@ fn go_to_background() -> io::Result<()> {
     Ok(())
 }
 
-/// Must be called before other threads start, so that these signals reach only this one.
-fn unmount_on_signals(mut unmounter: fuser::SessionUnmounter) -> io::Result<()> {
+/// These signals wait from now on, in all threads that start later, until `unmount_on_signals` takes them.
+fn hold_signals() -> libc::sigset_t {
     // SAFETY: the set is initialized by sigemptyset before it is used
-    let signals = unsafe {
+    unsafe {
         let mut signals = std::mem::zeroed();
         libc::sigemptyset(&mut signals);
         for signal in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
@@ -156,7 +158,10 @@ fn unmount_on_signals(mut unmounter: fuser::SessionUnmounter) -> io::Result<()> 
         }
         libc::pthread_sigmask(libc::SIG_BLOCK, &signals, std::ptr::null_mut());
         signals
-    };
+    }
+}
+
+fn unmount_on_signals(signals: libc::sigset_t, mut unmounter: fuser::SessionUnmounter) -> io::Result<()> {
     let wait = move || {
         loop {
             let mut signal = 0;

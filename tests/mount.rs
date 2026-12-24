@@ -239,8 +239,9 @@ fn deleted_open_file() {
     assert!(got == content[..400_000]);
     assert_eq!(file.metadata().unwrap().len(), 400_000);
     let _ = file.set_permissions(fs::Permissions::from_mode(0o600));
-    file.set_modified(SystemTime::UNIX_EPOCH).unwrap();
-    assert_eq!(file.metadata().unwrap().modified().unwrap(), SystemTime::UNIX_EPOCH);
+    let time = SystemTime::UNIX_EPOCH + Duration::from_secs(1_234_567_890);
+    file.set_modified(time).unwrap();
+    assert_eq!(file.metadata().unwrap().modified().unwrap(), time);
 }
 
 #[test]
@@ -251,9 +252,13 @@ fn permissions_and_times() {
     File::open(m.at("file")).unwrap().set_modified(time).unwrap();
     assert_eq!(fs::metadata(m.at("file")).unwrap().modified().unwrap(), time);
     assert!(m.is_compressed("file"));
-    if fs::set_permissions(m.at("file"), fs::Permissions::from_mode(0o640)).is_err() {
+    // vfat ignores this without an error
+    fs::write(m.below("probe"), "").unwrap();
+    let _ = fs::set_permissions(m.below("probe"), fs::Permissions::from_mode(0o640));
+    if fs::metadata(m.below("probe")).unwrap().mode() & 0o7777 != 0o640 {
         return skip("no permissions here");
     }
+    fs::set_permissions(m.at("file"), fs::Permissions::from_mode(0o640)).unwrap();
     assert_eq!(fs::metadata(m.at("file")).unwrap().mode() & 0o7777, 0o640);
     assert_eq!(fs::metadata(m.below("file")).unwrap().mode() & 0o7777, 0o640);
     let made = OpenOptions::new().write(true).create_new(true).mode(0o444).open(m.at("read-only")).unwrap();

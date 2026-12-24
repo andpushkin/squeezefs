@@ -1,0 +1,85 @@
+#!/bin/bash
+# Runs all tests with the source directory on different filesystems.
+#
+#   tests/any-fs.sh                 all that this machine can make
+#   tests/any-fs.sh ext4 vfat       only these
+#
+# Run as a normal user. sudo is used to mount images, which are files in a temporary directory.
+# If it needs a password without a terminal, set SUDO="sudo -A" and SUDO_ASKPASS.
+# With AS_ROOT=1 the tests themselves run as root too.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+read -ra sudo <<<"${SUDO:-sudo}"
+all=(ext4 btrfs xfs f2fs vfat exfat tmpfs overlay)
+wanted=("$@")
+[ ${#wanted[@]} -gt 0 ] || wanted=("${all[@]}")
+
+work=$(mktemp -d)
+mounted=()
+cleanup() {
+    for ((i = ${#mounted[@]} - 1; i >= 0; i--)); do
+        "${sudo[@]}" umount "${mounted[i]}" || "${sudo[@]}" umount -l "${mounted[i]}"
+    done
+    "${sudo[@]}" rm -rf --one-file-system "$work"
+}
+trap cleanup EXIT
+"${sudo[@]}" true
+
+mapfile -t tests < <(cargo test --no-run 2>&1 | sed -n 's/^ *Executable .*(\(.*\))$/\1/p')
+[ ${#tests[@]} -gt 0 ] || { echo "the tests do not build, see: cargo test --no-run"; exit 1; }
+
+# Mounts filesystem $1 at $2
+prepare() {
+    local fs=$1 dir=$2 image="$work/$1.img" owner="uid=$(id -u),gid=$(id -g)"
+    mkdir -p "$dir"
+    case $fs in
+    tmpfs) "${sudo[@]}" mount -t tmpfs -o "size=600m,mode=0777" tmpfs "$dir" ;;
+    overlay)
+        # The layers of an overlay cannot be on every filesystem, so they get their own
+        prepare tmpfs "$work/overlay-layers" || return
+        mkdir "$work/overlay-layers/"{lower,upper,work}
+        "${sudo[@]}" mount -t overlay -o "lowerdir=$work/overlay-layers/lower,upperdir=$work/overlay-layers/upper,workdir=$work/overlay-layers/work" overlay "$dir"
+        ;;
+    *)
+        command -v "mkfs.$fs" >/dev/null || { echo "there is no mkfs.$fs"; return 1; }
+        truncate -s 1G "$image"
+        "mkfs.$fs" "$image" || return
+        case $fs in
+        vfat | exfat) "${sudo[@]}" mount -o "loop,$owner" "$image" "$dir" ;;
+        *) "${sudo[@]}" mount -o loop "$image" "$dir" ;;
+        esac
+        ;;
+    esac || return
+    mounted+=("$dir")
+    case $fs in vfat | exfat) ;; *) "${sudo[@]}" chown "$(id -u):$(id -g)" "$dir" ;; esac
+}
+
+run() {
+    local fs=$1 failed=0 as=()
+    [ -z "${AS_ROOT:-}" ] || as=("${sudo[@]}" env "SQUEEZEFS_STRESS_SECONDS=${SQUEEZEFS_STRESS_SECONDS:-5}")
+    for test in "${tests[@]}"; do
+        "${as[@]}" env "SQUEEZEFS_TEST_DIR=$work/$fs" timeout 300 "$test" --nocapture || failed=1
+    done >"$work/$fs.log" 2>&1
+    return $failed
+}
+
+declare -A jobs
+for fs in "${wanted[@]}"; do
+    if prepare "$fs" "$work/$fs" >"$work/$fs.log" 2>&1; then
+        run "$fs" &
+        jobs[$fs]=$!
+    else
+        echo "$fs: not available on this machine: $(grep -v '^ *dmesg' "$work/$fs.log" | tail -1)"
+    fi
+done
+
+result=0
+for fs in "${!jobs[@]}"; do
+    if wait "${jobs[$fs]}"; then verdict=passed; else verdict=FAILED result=1; fi
+    count=$(awk '/^test result:/ { n += $4 } END { print n + 0 }' "$work/$fs.log")
+    echo "$fs: $verdict, $count tests"
+    grep -h '^skipped' "$work/$fs.log" | sort | uniq -c | sed 's/^ */    /' || true
+    [ $verdict = passed ] || grep -hE 'panicked|FAILED|left:|right:|error' -A2 "$work/$fs.log" | head -60
+done
+exit $result

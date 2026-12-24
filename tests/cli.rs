@@ -120,6 +120,19 @@ fn sigterm_unmounts() {
 }
 
 #[test]
+fn sigterm_right_after_mounting() {
+    for _ in 0..30 {
+        let dir = test_dir();
+        let mut child = Command::new(PROGRAM).arg("--foreground").arg(dir.path()).spawn().unwrap();
+        while !is_mounted(dir.path()) {}
+        let _mounted = Mounted(dir.path().to_owned());
+        rustix::process::kill_process(rustix::process::Pid::from_child(&child), rustix::process::Signal::TERM).unwrap();
+        assert!(child.wait().unwrap().success());
+        assert!(!is_mounted(dir.path()));
+    }
+}
+
+#[test]
 fn compresses_by_itself() {
     let dir = test_dir();
     let daemon = Daemon::start(&["--delay", "0", "--idle-threshold", "100", "--level", "1"], dir.path());

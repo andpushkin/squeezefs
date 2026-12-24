@@ -539,6 +539,8 @@ impl Engine {
     fn written(&self, ino: u64, node: &Node, state: &mut State) {
         node.version.fetch_add(1, Ordering::Relaxed);
         state.known = None;
+        // Its size and time may be the same as before
+        self.list(ino, None, None);
         if state.writers == 0
             && let Err(error) = self.wrap(ino, state)
         {
@@ -687,6 +689,10 @@ impl Engine {
             return Ok(Outcome::Skipped);
         }
         let not_worth_it = || {
+            let _state = node.state.lock().unwrap();
+            if node.version.load(Ordering::Relaxed) != version {
+                return Ok(Outcome::Changed);
+            }
             self.list(ino, None, Some(Checked { size: meta.size, mtime: meta.mtime }));
             Ok(Outcome::NotWorthIt)
         };
@@ -1541,6 +1547,60 @@ mod tests {
         m.engine.write(ino, &text(300_000), 0).unwrap();
         m.engine.close(ino, true);
         assert_eq!(m.engine.waiting(), 1);
+        assert_eq!(m.compress(ino), Outcome::Compressed);
+    }
+
+    /// Like `cp -p` and `rsync -t`, and like any change on filesystems that store times in steps of 2 s
+    fn change_but_keep_time(m: &Mount, ino: u64, content: &[u8]) {
+        let time = m.engine.stat(ino).unwrap().mtime;
+        m.engine.open(ino, true, false).unwrap();
+        m.engine.write(ino, content, 0).unwrap();
+        m.engine.close(ino, true);
+        m.engine.set_times(ino, &times(None, Some(time))).unwrap();
+        assert_eq!(m.engine.stat(ino).unwrap().mtime, time);
+    }
+
+    #[test]
+    fn change_that_keeps_size_and_time_is_noticed() {
+        let m = new();
+        let ino = m.put("file", &random(300_000));
+        assert_eq!(m.compress(ino), Outcome::NotWorthIt);
+        change_but_keep_time(&m, ino, &text(300_000));
+        assert_eq!(m.engine.waiting(), 1);
+        assert_eq!(m.compress(ino), Outcome::Compressed);
+    }
+
+    #[test]
+    fn change_while_it_is_checked_is_noticed() {
+        // The samples that `looks_compressible` takes can be compressed, all the rest cannot
+        let (len, sample) = (5_000_000, 65536);
+        let mut content = random(len);
+        for i in 0..4 {
+            content[i * ((len - sample) / 3)..][..sample].copy_from_slice(&text(sample));
+        }
+        let m = new();
+        let ino = m.put("unchanged", &content);
+        let mut calls = 0;
+        let count = &mut || {
+            calls += 1;
+            true
+        };
+        assert_eq!(m.engine.compress(ino, count).unwrap(), Outcome::NotWorthIt);
+        assert!(calls > 1);
+
+        let ino = m.put("file", &content);
+        // The piece that is read next stays the same, so it is still found to be too big
+        let next = (calls - 1) * format::CHUNK..calls * format::CHUNK;
+        let mut changed = text(len);
+        changed[next.clone()].copy_from_slice(&content[next]);
+        let change_in_last_call = &mut || {
+            calls -= 1;
+            if calls == 0 {
+                change_but_keep_time(&m, ino, &changed);
+            }
+            true
+        };
+        assert_eq!(m.engine.compress(ino, change_in_last_call).unwrap(), Outcome::Changed);
         assert_eq!(m.compress(ino), Outcome::Compressed);
     }
 
