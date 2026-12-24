@@ -16,7 +16,10 @@
 - A crash leaves the old or the new version of a file.
 - Compressed files are valid zstd streams.
 - Defaults: level 9, piece 128 KiB, delay 5 s, idle threshold 25 %, minimum saving 10 %, skip files of 4096 bytes or less.
-- Lock order: file state, then tree. Never take a file state while holding the tree.
+- Every folder with something to record has `.squzefs/compressed` and `.squzefs/checked`; the name is exactly `.squzefs`. Never visible through the mount.
+- The lists are hints checked against size and modification time; the header in the file decides otherwise.
+- License: MIT.
+- Lock order: file state, then tree, then folder index. Never go the other way.
 
 ## Review Focus
 
@@ -64,15 +67,30 @@
 **Files:** Create `src/lower.rs`.
 
 **Interfaces — Produces:**
-- `Lower::open(&Path) -> io::Result<Lower>`: opens, locks, empties `.squeezefs`, probes case sensitivity; `.root() -> BorrowedFd`, `.case_insensitive() -> bool`
-- `.temp() -> io::Result<Temp>`; `Temp { file: File, .. }` removes its file on drop
+- `HIDDEN: &str = ".squzefs"`; `.is_hidden(&OsStr) -> bool`
+- `Lower::open(&Path) -> io::Result<Lower>`: opens, locks, probes case sensitivity; `.root() -> BorrowedFd`, `.case_insensitive() -> bool`
+- `.hidden_dir(folder: &Path) -> io::Result<()>`: creates `.squzefs`, keeps the folder's times
+- `.temp(folder: &Path) -> io::Result<Temp>` in `.squzefs`; `Temp { file: File, .. }` removes its file on drop
+- `.clean_hidden(folder: &Path)`: removes temporary files of earlier runs; `.remove_hidden_if_alone(folder: &Path) -> io::Result<()>`: before `rmdir`
 - `.swap_in(Temp, &Path) -> io::Result<File>`: rename over the path, keep the parent's times
 - `copy_metadata(from: &File, to: &File) -> io::Result<()>`: owner, mode, xattrs, times; error if something cannot be kept
 - `can_be_replaced(&File) -> bool`: false for immutable, append-only, nodatacow
 - `Stamp { dev, ino, size, mtime, ctime }`, `Stamp::of(&Stat)`
 - xattr helpers by path relative to the root, not following links
 
-- [ ] Tests first: `swap_keeps_parent_times`, `second_open_is_refused`, `leftover_temp_files_are_removed`, `metadata_is_copied`
+- [ ] Tests first: `swap_keeps_parent_times`, `second_open_is_refused`, `leftover_temp_files_are_removed`, `metadata_is_copied`, `hidden_folder_goes_with_its_folder`
+- [ ] Run; expected: FAIL. Implement. Run; expected: PASS. Commit.
+
+### Task 3b: Folder lists
+
+**Files:** Create `src/index.rs`.
+
+**Interfaces — Produces:**
+- `Index { compressed: BTreeMap<OsString, Compressed>, checked: BTreeMap<OsString, Checked> }`
+- `Compressed { size: u64, stored: u64, mtime: Mtime }`, `Checked { size: u64, mtime: Mtime }`, `Mtime = (i64, u32)`
+- `Index::load(&Lower, folder: &Path) -> Index` (missing or unreadable lines are skipped), `.save(&Lower, folder: &Path) -> io::Result<()>` (temporary file and rename)
+
+- [ ] Tests first: `lists_survive_reload`, `strange_names_survive` (tab, newline, backslash, invalid UTF-8), `broken_lines_are_skipped`, `lists_are_readable_text` (literal expected file content)
 - [ ] Run; expected: FAIL. Implement. Run; expected: PASS. Commit.
 
 ### Task 4: Inode table
@@ -93,7 +111,7 @@
 
 **Interfaces — Consumes:** Tasks 1-4. **Produces:** `Engine::new(Lower, Options) -> Engine`; `Options { level, min_saving, .. }`; `open`, `close`, `read`, `write`, `truncate`, `stat`, `compress(ino, &mut dyn FnMut() -> bool) -> io::Result<Outcome>`; `enum Outcome { Compressed, NotWorthIt, InUse, Skipped, Changed }`.
 
-- [ ] Tests first (no mount, direct calls): `compress_then_read`, `size_is_the_real_size`, `write_unpacks`, `truncating_open_replaces`, `open_reader_sees_later_write`, `write_during_compression_wins`, `file_that_looks_compressed_is_kept`, `chmod_unreadable_keeps_size`, `read_only_directory_can_still_be_written`, `hard_link_unpacks_first`, `incompressible_is_remembered_until_changed`, `unlinked_open_file_can_be_written`
+- [ ] Tests first (no mount, direct calls): `compress_then_read`, `size_is_the_real_size`, `write_unpacks`, `truncating_open_replaces`, `open_reader_sees_later_write`, `write_during_compression_wins`, `file_that_looks_compressed_is_kept`, `chmod_unreadable_keeps_size`, `read_only_directory_can_still_be_written`, `hard_link_unpacks_first`, `incompressible_is_remembered_until_changed`, `lists_name_compressed_and_checked_files`, `lists_follow_rename_and_delete`, `lost_lists_do_not_matter`, `stale_lists_do_not_matter`, `unlinked_open_file_can_be_written`
 - [ ] Run; expected: FAIL. Implement. Run; expected: PASS. Commit.
 
 ### Task 6: FUSE filesystem
@@ -102,7 +120,7 @@
 
 **Interfaces — Consumes:** `Engine`. **Produces:** `Squeeze::new(Arc<Engine>)` implementing `fuser::Filesystem`; `mount_config(..) -> fuser::Config`; control xattrs `user.squeezefs.{stored,queue,compress}`.
 
-- [ ] Tests first, on real mounts: file and directory operations, rename variants, symlinks, hard links, `mmap`, append, sparse seek, xattrs, open-unlinked, `.squeezefs` hidden, in-place mount, `du` smaller than size
+- [ ] Tests first, on real mounts: file and directory operations, rename variants, symlinks, hard links, `mmap`, append, sparse seek, xattrs, open-unlinked, `.squzefs` hidden, `rmdir` and rename over a folder that has one, in-place mount, `du` smaller than size
 - [ ] Run; expected: FAIL. Implement. Run; expected: PASS. Commit.
 
 ### Task 7: Background worker
@@ -120,6 +138,7 @@
 
 **Interfaces — Produces:** `squeezefs [OPTIONS] SOURCE [MOUNTPOINT]`, `status`, `compress`, `decompress`.
 
+- [ ] Add `LICENSE` (MIT) and `license = "MIT"`.
 - [ ] Tests first: `mounts_in_place_in_background`, `sigterm_unmounts`, `status_reports_savings`, `compress_command`, `decompress_restores_plain_files`, `refuses_second_mount`
 - [ ] Run; expected: FAIL. Implement. Run; expected: PASS. Commit.
 
