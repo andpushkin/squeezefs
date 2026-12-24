@@ -86,6 +86,21 @@ jobs:
       - run: packaging/build.sh
       - name: Install and use the packages on several distributions
         run: packaging/test.sh
+      - name: A permanent folder in /etc/fstab, mounted by systemd
+        run: |
+          sudo apt-get update && sudo apt-get install -y ./dist/*.deb zstd
+          sudo mkdir -m 777 /data
+          echo '/data  /data  squeezefs  allow_other,nofail,delay=0,idle_threshold=100  0  0' | sudo tee -a /etc/fstab
+          sudo systemctl daemon-reload
+          sudo systemctl start data.mount
+          seq 300000 >/data/numbers
+          for _ in $(seq 30); do
+            squeezefs status /data | grep 'Compressed: 1 file' && break
+            sleep 1
+          done
+          seq 300000 | cmp - /data/numbers
+          sudo systemctl stop data.mount
+          zstd -dc </data/numbers | cmp - <(seq 300000)
       - uses: actions/upload-artifact@v7
         with:
           name: packages-${{ matrix.arch }}

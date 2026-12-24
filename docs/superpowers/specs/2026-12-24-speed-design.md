@@ -60,9 +60,13 @@ system call that needs it.
   preparation takes longer than it saves.
 - A written file that looks like one of ours is wrapped when the last handle
   closes, not the last one that writes.
-- The kernel does not tell us about direct writes, so as root we could not clear
-  the set-user-ID bit. As root, files that others can write, or that have such
-  a bit, are not direct.
+- The kernel does not tell us about direct writes, so we cannot clear the
+  set-user-ID bit then. The filesystem below does it, unless the one who handed
+  over the file has the right `CAP_FSETID`. So root gives that up for this call.
+  Files that have such a bit are not direct, and the kernel must not remember
+  their attributes, because they can get it while they are open. (Before, files
+  that others can write were not direct as root. But on Ubuntu and Fedora all
+  files of normal users are like that, for their group.)
 
 **Fewer requests.** Names, missing names and attributes are remembered for 60 s,
 because only we change them; 1 s and no missing names where `a` and `A` are the
@@ -90,6 +94,42 @@ opened, which is one read from the disk per file. Now the last line of the list
 so btrfs and xfs share the data.
 
 **Compressed files** are unpacked ahead by several helpers when read in order.
+
+**All processors** compress, compare and unpack. A thread takes the next 128 KiB
+piece as soon as it is done with one, so slow processors get less. Pieces are
+written in order. A thread is only added if there are 4 pieces for it, or 8 to
+unpack: with less, starting it took longer than it saved. Many small files are shared
+out one by one. There are two crews: one for the queue, one for what somebody
+waits for (`squeezefs compress`, opening a compressed file to change it).
+
+**Out of the way.** Lowest priority is not enough. While 4 of 8 processors were
+compressing, another program with one thread sometimes took 170 ms for what else
+took 60, though 4 processors were free. Probably the scheduler had put it on a
+slow one and left it there. `SCHED_IDLE` for the helpers did not avoid that. With 2
+threads it never happened. So the crew for the queue gets all processors only
+while others use less than half of one, and otherwise a quarter. It looks every
+200 ms, and threads leave after the piece they work on. Then: 59 to 61 ms in 10 of
+10 tries. (Alone it takes 50 ms; one thread in the background costs the same.)
+
+220 MB in memory, in seconds, with one thread and level 9 as it was before, and now:
+
+| | before | now |
+|---|---|---|
+| `squeezefs compress`, one large file | 4.7 | 0.8 |
+| The same, many files | 1.9 | 1.1 |
+| One large file in the background, from the first byte written | 5.2 | 1.3 |
+| Many files in the background | 5.2 | 1.6 |
+| `squeezefs decompress`, many files | 0.57 | 0.22 |
+
+**Level 5.** 453 MB of programs and source, all processors together:
+
+| Level | Processor time | Stored |
+|---|---|---|
+| 9 | 24 s | 160 MB |
+| 6 | 16.5 s | 161 MB |
+| 5 | 13.9 s | 164 MB |
+| 3 | 11.7 s | 170 MB |
+| 1 | 6.5 s | 176 MB |
 
 **`--write-cache`** (off): programs write into memory and the data follows
 later. Fast without any privileges, but a full disk is reported by `close` and

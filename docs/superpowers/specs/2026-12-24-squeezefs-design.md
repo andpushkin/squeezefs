@@ -40,7 +40,10 @@ is closed, while the CPU is idle.
 
 **Use.** `squeezefs DIR` mounts over the directory itself. `squeezefs SOURCE
 MOUNTPOINT` keeps them apart. Existing files keep working.
-`squeezefs status DIR` shows the space saved, `squeezefs compress PATH`
+`mount.squeezefs` is the same program under the name that `mount` looks for, for
+`/etc/fstab`: type `squeezefs`, own options with `_`. The usual way for FUSE,
+type `fuse.squeezefs`, works only where `mount.fuse` is installed: not on Fedora,
+AlmaLinux and Alpine. `squeezefs status DIR` shows the space saved, `squeezefs compress PATH`
 compresses now, `squeezefs decompress DIR` turns an unmounted directory back
 into plain files (added: the way out).
 
@@ -48,19 +51,35 @@ into plain files (added: the way out).
 it stayed closed for 5 s (`--delay`) and other programs use less than 25 % of
 the CPU (`--idle-threshold`), measured from `/proc/stat` minus our own use.
 PSI is not required. The worker runs at nice 19 with the lowest best-effort I/O
-priority and pauses between 128 KiB pieces when the machine gets busy. Not
+priority and pauses between 128 KiB pieces when the machine gets busy. It uses
+all processors, but only a quarter of them while others use half of one or more
+(see the speed document). Not
 `SCHED_IDLE` or idle I/O priority: the worker shares locks with the threads
 that answer programs, and could then hold one without ever getting to run. A file that is
 changed again after it was compressed waits 4 times longer each time, up to
 1024 times the delay, so logs are not recompressed all the time.
 
-**Whether.** Skipped: 4 KiB and smaller, more than one hard link, `nodatacow`,
+**Whether.** Skipped: 8 KiB and smaller, more than one hard link, `nodatacow`,
 append-only and immutable files, and files whose owner or attributes cannot be
 kept. Otherwise four 64 KiB samples are compressed at level 1. If they save at
-least 10 % (`--min-saving`) the whole file is compressed at level 9
-(`--level`) and the result is kept only if it saves at least 10 % in 4 KiB
-blocks. A "no" is remembered in the folder's `checked` list until the file is
-opened for writing, or has another size or modification time.
+least 30 % (`--min-saving`, asked for by the user) the whole file is compressed
+at level 5 (`--level`) and the result is kept only if it saves at least 30 % in
+4 KiB blocks. A "no" is remembered in the folder's `checked` list, with a hash.
+
+**The hash** (asked for by the user: do not try the same content twice). FNV-1a
+over the size and the four samples. While size and modification time are the
+same, the file is not even read. If they differ, because it was saved again, the
+samples are read and the hash decides. It covers the samples and not the whole
+file, because reading all of a large video again is most of the work that this
+is to avoid. If a file was changed only between the samples, we may miss that it
+is worth compressing now; it stays plain, nothing is lost. So the hash decides
+only about that, never about whether a list entry fits a compressed file.
+
+**8 KiB.** A file of 4 to 8 KiB can save one block at most. Measured on `/usr`
+and on the Linux source: such files are 26 % and 33 % of all that can become
+smaller, but give 0.5 % and 4.8 % of the savings. Each costs about 7 ms to
+compress on btrfs, and 10 to 45 µs more at every reading. Up to 16 KiB it would
+be 1.8 % and 14 %, which is worth it for source code.
 
 **Changing a compressed file.** Opening it for writing unpacks it first.
 Opening it with `O_TRUNC` just replaces it with an empty file.
@@ -71,7 +90,8 @@ something to record gets a hidden folder `.squzefs` with two text files:
 - `compressed`: files that must be unpacked before use. One per line: real
   size, stored size, modification time, name.
 - `checked`: files that were checked and are not worth compressing. One per
-  line: size, modification time, name.
+  line: size, modification time, hash, name. Size and time are 0 if the file was
+  opened for writing since, then only the hash counts.
 
 Fields are separated by tabs; backslash, tab and newline in names are written
 as `\\`, `\t`, `\n`. An entry counts only while size and modification time
@@ -124,7 +144,8 @@ it is wrapped in a compressed file on close, so it reads back unchanged.
 
 ## Structure
 
-`format` (on-disk format), `policy` (is it worth it), `idle` (CPU load),
+`format` (on-disk format), `policy` (is it worth it), `idle` (CPU load), `crew`
+(threads that share the work on files),
 `lower` (system calls on the source directory), `index` (the two lists of a
 folder), `tree` (inode numbers and
 names), `engine` (open, unpack, compress, swap), `worker` (queue), `fs` (FUSE
