@@ -970,8 +970,35 @@ impl Engine {
         lock(&*self.node(ino)?)?.backing.clone().ok_or_else(|| Errno::BADF.into())
     }
 
+    /// Reads from an open file that we got before, or from what took its place.
+    ///
+    /// A compressed file may be rewritten in place meanwhile. Then its pieces are not there any
+    /// more, but the file is not damaged.
+    fn read_from(
+        &self,
+        ino: u64,
+        backing: &mut Arc<Backing>,
+        buf: &mut [u8],
+        offset: u64,
+    ) -> io::Result<usize> {
+        loop {
+            let error = match &backing.data {
+                Data::Plain(file) => return format::read_up_to(file, buf, offset),
+                Data::Packed(reader) => match reader.read_at(buf, offset) {
+                    Ok(n) => return Ok(n),
+                    Err(error) => error,
+                },
+            };
+            // This waits for the end of the rewriting
+            match self.backing(ino) {
+                Ok(now) if !Arc::ptr_eq(&now, backing) => *backing = now,
+                _ => return Err(error),
+            }
+        }
+    }
+
     pub fn read(&self, ino: u64, buf: &mut [u8], offset: u64) -> io::Result<usize> {
-        let backing = self.backing(ino)?;
+        let mut backing = self.backing(ino)?;
         match &backing.data {
             Data::Plain(file) => {
                 if QUICK.get() && !self.cannot_tell.load(Ordering::Relaxed) {
@@ -994,7 +1021,7 @@ impl Engine {
                         }
                     });
                 }
-                ready.map_or_else(|| reader.read_at(buf, offset), Ok)
+                ready.map_or_else(|| self.read_from(ino, &mut backing, buf, offset), Ok)
             }
         }
     }
@@ -1004,8 +1031,8 @@ impl Engine {
     pub fn copy(&self, from: u64, from_at: u64, to: u64, to_at: u64, len: u64) -> io::Result<u64> {
         const MOST: u64 = 128 << 20;
         const MOST_BY_HAND: usize = 8 << 20;
-        let (from, to) = (self.backing(from)?, self.backing(to)?);
-        if let Data::Plain(file) = &from.data {
+        let (mut source, to) = (self.backing(from)?, self.backing(to)?);
+        if let Data::Plain(file) = &source.data {
             let (mut from_at, mut to_at) = (from_at, to_at);
             let len = len.min(MOST) as usize;
             match rfs::copy_file_range(file, Some(&mut from_at), to.file(), Some(&mut to_at), len) {
@@ -1019,10 +1046,7 @@ impl Engine {
         while done < len {
             let part = &mut buf[..format::CHUNK.min(len - done)];
             let at = from_at + done as u64;
-            let n = match &from.data {
-                Data::Plain(file) => format::read_up_to(file, part, at)?,
-                Data::Packed(reader) => reader.read_at(part, at)?,
-            };
+            let n = self.read_from(from, &mut source, part, at)?;
             if n == 0 {
                 break;
             }
@@ -2086,6 +2110,26 @@ mod tests {
         content[..5].copy_from_slice(b"HELLO");
         assert!(m.raw("file") == content);
         assert!(m.raw("link") == content, "still the same file");
+    }
+
+    #[test]
+    fn reader_from_before_the_file_was_rewritten_in_place() {
+        let m = new();
+        if !m.supports_links() {
+            return;
+        }
+        let content = text(10 * format::CHUNK);
+        let ino = m.put_compressed("file", &content);
+        fs::hard_link(m.dir.path().join("file"), m.dir.path().join("made outside")).unwrap();
+        m.engine.open(ino, false, false).unwrap();
+        // This is as far as a program came that reads
+        let mut backing = m.engine.backing(ino).unwrap();
+        m.engine.open(ino, true, false).unwrap();
+        let (mut buf, at) = ([0; 1000], 5 * format::CHUNK);
+        let Data::Packed(reader) = &backing.data else { panic!("it was compressed") };
+        assert!(reader.read_at(&mut buf, at as u64).is_err(), "the pieces are gone");
+        assert_eq!(m.engine.read_from(ino, &mut backing, &mut buf, at as u64).unwrap(), buf.len());
+        assert!(buf[..] == content[at..][..buf.len()]);
     }
 
     #[test]
