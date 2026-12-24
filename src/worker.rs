@@ -56,13 +56,14 @@ fn run(engine: &Engine, idle_threshold: f64) {
             continue;
         };
         if gate.pass(&stop) {
-            match engine.compress(ino, &mut || gate.pass(&stop)) {
+            match engine.work_on(ino, &mut || gate.pass(&stop)) {
                 Ok(outcome) => log::debug!("inode {ino}: {outcome:?}"),
                 // It stays as it was, and is tried again after its next use
                 Err(error) => log::info!("cannot compress inode {ino}: {error}"),
             }
+        } else {
+            engine.unpin(ino);
         }
-        engine.unpin(ino);
     }
 }
 

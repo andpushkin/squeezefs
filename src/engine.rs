@@ -206,6 +206,8 @@ pub struct Engine {
     unsaved: Mutex<BTreeSet<u64>>,
     /// Folders whose saved lists may be incomplete
     unsure: Mutex<BTreeSet<u64>>,
+    /// A file from the queue is being compressed
+    working: AtomicBool,
     queue: Queue,
     helpers: Helpers,
     /// The filesystem below cannot say whether data is in memory
@@ -292,6 +294,7 @@ impl Engine {
             tree: RwLock::new(tree),
             unsaved: Mutex::default(),
             unsure: Mutex::default(),
+            working: AtomicBool::new(false),
             queue: Queue::default(),
             helpers: Helpers::new(16),
             cannot_tell: AtomicBool::new(false),
@@ -1111,8 +1114,18 @@ impl Engine {
         self.options.delay * 4u32.pow(rewrites.min(5))
     }
 
+    /// How many files wait to be compressed, with the one that is being compressed
     pub fn waiting(&self) -> usize {
-        self.queue.len()
+        self.queue.len() + usize::from(self.working.load(Ordering::Relaxed))
+    }
+
+    /// Compresses a file from the queue.
+    pub fn work_on(&self, ino: u64, go_on: &mut dyn FnMut() -> bool) -> io::Result<Outcome> {
+        self.working.store(true, Ordering::Relaxed);
+        let result = self.compress(ino, go_on);
+        self.working.store(false, Ordering::Relaxed);
+        self.unpin(ino);
+        result
     }
 
     /// Nobody will tell us when a file is not used any more that was not opened here, or is only
@@ -2414,6 +2427,22 @@ mod tests {
         assert!(!m.is_compressed("late"));
         drop(other);
         assert_eq!(m.compress(ino), Outcome::Compressed);
+    }
+
+    #[test]
+    fn file_being_compressed_still_waits() {
+        let m = new();
+        let ino = m.put("file", &text(500_000));
+        m.engine.queue().push(ino, Instant::now());
+        assert_eq!(m.engine.queue().next(Duration::from_secs(20)), Some(ino));
+        let mut waiting = Vec::new();
+        let outcome = m.engine.work_on(ino, &mut || {
+            waiting.push(m.engine.waiting());
+            true
+        });
+        assert_eq!(outcome.unwrap(), Outcome::Compressed);
+        assert!(!waiting.is_empty() && waiting.iter().all(|n| *n == 1), "{waiting:?}");
+        assert_eq!(m.engine.waiting(), 0);
     }
 
     #[test]
