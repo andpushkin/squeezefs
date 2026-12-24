@@ -30,7 +30,12 @@ soon() {
     exit 1
 }
 as_nobody() {
-    if command -v su >/dev/null; then su -s /bin/sh -c "$1" nobody; else chroot --userspec=nobody / /bin/sh -c "$1"; fi
+    # Some have no `su`, or one that refuses nobody. The `chroot` of BusyBox has no users.
+    if chroot --userspec=nobody / true 2>/dev/null; then
+        chroot --userspec=nobody / /bin/sh -c "$1"
+    else
+        su -s /bin/sh -c "$1" nobody
+    fi
 }
 compressed() { squeezefs compress /data && squeezefs status /data | grep -q 'Compressed: 1 file'; }
 
