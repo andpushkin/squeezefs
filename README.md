@@ -17,7 +17,7 @@ install -Dt ~/.local/bin target/release/squeezefs
 squeezefs ~/data                  # mounts over the directory itself
 squeezefs ~/data ~/view           # or shows it somewhere else
 squeezefs status ~/data           # how much is saved
-squeezefs compress ~/data         # do not wait, compress now
+squeezefs compress ~/data         # do not wait, compress now with all processors
 fusermount3 -u ~/data             # unmount
 squeezefs decompress ~/data       # unmounted: back to plain files, for good
 ```
@@ -32,9 +32,29 @@ their next use, or all at once with `squeezefs compress`.
 | `--idle-threshold` | 25 | compress only while other programs use less than this percentage of all processors |
 | `--min-saving` | 10 | percentage by which a file must become smaller |
 | `--allow-other` | off | let other users in, needs root or `user_allow_other` in `/etc/fuse.conf` |
+| `--write-cache` | off | write into memory first, see below |
+| `--no-busy-wait` | off | sleep between requests: saves a little energy, much slower |
+| `--recheck` | off | look into every file once instead of relying on the lists, see below |
 | `-f`, `-v` | off | stay in the foreground, say what happens to each file |
 
 For a directory with files of several users, mount as root with `--allow-other`.
+
+### Faster
+
+The kernel can read and write plain files itself, without asking squeezefs for
+each piece. It allows that only to root, or to a program with this capability:
+
+```sh
+sudo setcap cap_sys_admin+p ~/.local/bin/squeezefs    # again after each update
+```
+
+squeezefs uses the capability for that one system call and nothing else. Without
+it everything works, only slower. It has no effect over overlay and other
+filesystems that are layers themselves.
+
+Without the capability, `--write-cache` makes writing faster: data goes into
+memory first. The price is that a full disk is reported only when a file is
+closed or synced, and many programs do not look at that.
 
 ## How it works
 
@@ -58,9 +78,10 @@ text files:
 - `checked`: files that were tried and are not worth compressing
 
 It does not show up in the mounted directory, only in the source directory below
-it. The lists save work and nothing depends on them: a compressed
-file also says so itself, so files can be moved and lists deleted while
-unmounted.
+it. The lists only save work: a compressed file also says so itself. So lists can
+be deleted while unmounted. If you moved or restored compressed files while
+unmounted, mount once with `--recheck`, otherwise they can show their compressed
+size until they are used.
 
 ### File format
 
@@ -80,33 +101,40 @@ Without squeezefs, `zstd -dc < file` unpacks it.
 
 Not on a filesystem that already compresses, such as btrfs with `compress=zstd`:
 little is left to save. Elsewhere it depends on the files. Measured on a phone
-(Snapdragon 865, files in memory) with 389 MB of programs and C headers:
+(Snapdragon 865, files in memory) with 397 MB of programs and C headers, which
+are then stored in 128 MB (68 % saved):
 
-| | |
-|---|---|
-| Stored in | 128 MB (67 % saved) |
-| Compress everything, level 9 | 17 s |
-| Write a large file | 140 MB/s, 1600 MB/s without squeezefs |
-| Read all, compressed | 75 MB/s |
-| Read all, not compressed | 150 MB/s |
-| Read again, from the kernel's cache | 260 MB/s |
+| | squeezefs | without |
+|---|---|---|
+| Compress everything, level 9 | 3 s | |
+| Write a large file | 370 MB/s | 1700 MB/s |
+| Copy all files into it | 190 MB/s | 830 MB/s |
+| Read all, compressed | 280 MB/s | |
+| Read all, not compressed | 540 MB/s | 4600 MB/s |
+| Read again, compressed | 890 MB/s | |
+| Read again, not compressed | 1300 MB/s | 4600 MB/s |
 
-The difference to the plain filesystem is the price of FUSE: each request goes
-through another process. Photos, video and archives do not become smaller and
-only pay that price.
+This is without the capability from above. With `--write-cache` a large file is
+written at 510 MB/s, but reading is slower.
+
+The difference to the plain filesystem is the price of FUSE: requests go through
+another process. With files in memory it looks largest, most disks are slower than
+that. Photos, video and archives do not become smaller and only pay that price.
 
 ## Tests
 
 ```sh
 cargo test                        # in a temporary directory
 tests/any-fs.sh                   # on real filesystems in image files, uses sudo to mount
+WITH_CAPABILITY=1 tests/any-fs.sh # the same while the kernel uses plain files itself
 SQUEEZEFS_STRESS_SECONDS=600 cargo test --test stress
 ```
 
 The tests pass on ext4, btrfs, vfat, tmpfs and overlay. `any-fs.sh` also knows
 xfs, f2fs and exfat, which were not available where it was written.
 
-[The design](docs/superpowers/specs/2026-12-24-squeezefs-design.md) has the
+[The design](docs/superpowers/specs/2026-12-24-squeezefs-design.md) and
+[what makes it fast](docs/superpowers/specs/2026-12-24-speed-design.md) have the
 details and the reasons.
 
 ## License
