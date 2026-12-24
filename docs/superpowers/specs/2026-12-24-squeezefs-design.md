@@ -27,8 +27,9 @@ is closed, while the CPU is idle.
 ## Approaches considered
 
 1. **Whole file swapped after close (chosen).** Files are written as they are.
-   A compressed copy replaces the file later. Writes run at full speed; the
-   price is unpacking a compressed file before it can be changed.
+   A compressed copy replaces the file later. Writes cost no more than FUSE
+   itself does; the price is unpacking a compressed file before it can be
+   changed.
 2. Compress each block on write. Saves space at once, but slows writes and
    needs its own block allocator and crash recovery. The request was for
    compression after close.
@@ -46,8 +47,10 @@ into plain files (added: the way out).
 **When.** A file is queued when its last handle closes. It is compressed once
 it stayed closed for 5 s (`--delay`) and other programs use less than 25 % of
 the CPU (`--idle-threshold`), measured from `/proc/stat` minus our own use.
-PSI is not required. The worker runs as `SCHED_IDLE` with idle I/O priority
-and pauses between 128 KiB pieces when the machine gets busy. A file that is
+PSI is not required. The worker runs at nice 19 with the lowest best-effort I/O
+priority and pauses between 128 KiB pieces when the machine gets busy. Not
+`SCHED_IDLE` or idle I/O priority: the worker shares locks with the threads
+that answer programs, and could then hold one without ever getting to run. A file that is
 changed again after it was compressed waits 4 times longer each time, up to
 1024 times the delay, so logs are not recompressed all the time.
 
@@ -56,8 +59,8 @@ append-only and immutable files, and files whose owner or attributes cannot be
 kept. Otherwise four 64 KiB samples are compressed at level 1. If they save at
 least 10 % (`--min-saving`) the whole file is compressed at level 9
 (`--level`) and the result is kept only if it saves at least 10 % in 4 KiB
-blocks. A "no" is remembered in the folder's `checked` list until the file
-changes.
+blocks. A "no" is remembered in the folder's `checked` list until the file is
+opened for writing, or has another size or modification time.
 
 **Changing a compressed file.** Opening it for writing unpacks it first.
 Opening it with `O_TRUNC` just replaces it with an empty file.

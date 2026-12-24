@@ -1521,6 +1521,40 @@ mod tests {
     }
 
     #[test]
+    fn reading_goes_on_while_a_file_is_rewritten_in_place() {
+        // More pieces than are remembered, so that each read needs the file below
+        let content = text(100 * format::CHUNK);
+        for _ in 0..3 {
+            let m = new();
+            if !m.supports_links() {
+                return;
+            }
+            let ino = m.put_compressed("file", &content);
+            fs::hard_link(m.dir.path().join("file"), m.dir.path().join("made outside")).unwrap();
+            m.engine.open(ino, false, false).unwrap();
+            let done = std::sync::atomic::AtomicBool::new(false);
+            std::thread::scope(|scope| {
+                for start in 0..3 {
+                    let (m, done, content) = (&m, &done, &content);
+                    scope.spawn(move || {
+                        let mut buf = [0; 1000];
+                        for i in (start * 30..).take_while(|_| !done.load(Ordering::Relaxed)) {
+                            let at = i % 100 * format::CHUNK;
+                            assert_eq!(m.engine.read(ino, &mut buf, at as u64).unwrap(), buf.len());
+                            assert!(buf[..] == content[at..][..buf.len()]);
+                        }
+                    });
+                }
+                std::thread::sleep(Duration::from_millis(20));
+                let opened = m.engine.open(ino, true, false);
+                std::thread::sleep(Duration::from_millis(5));
+                done.store(true, Ordering::Relaxed);
+                opened.unwrap();
+            });
+        }
+    }
+
+    #[test]
     fn small_and_incompressible_files_stay() {
         let m = new();
         let small = m.put("small", &text(4096));
