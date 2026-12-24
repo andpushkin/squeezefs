@@ -312,15 +312,11 @@ impl Shared {
             return None;
         }
         let meta = Meta::of(file).ok()?;
-        let unsuitable = if self.user == 0 {
-            // The kernel does not tell us when such a file is written. The filesystem below takes the
-            // rights of a program away then, but not if we are root. So not if others can write to it.
-            meta.mode & 0o6022 != 0
-        } else {
-            // Only the owner can find out whether it is still used, see below
-            meta.uid != self.user
-        };
-        if unsuitable {
+        // Only root and the owner can find out whether it is still used, see below
+        let unsuitable = self.user != 0 && meta.uid != self.user;
+        // The kernel does not tell us when somebody writes, so we could not take the rights of a
+        // program away. The filesystem below does it, see `direct`, but better ask us each time.
+        if unsuitable || gives_rights(&meta) {
             return None;
         }
         // A program can close a file and still have it mapped into memory. We hear nothing of that
@@ -342,6 +338,11 @@ impl Shared {
 
     /// How long the kernel may remember what it is told about a file
     fn ttl(&self, meta: &Meta) -> Duration {
+        if self.direct.load(Ordering::Relaxed) && gives_rights(meta) {
+            // It may have been open already, and lose them when somebody writes. The kernel is told when
+            // that one closes it, which can be a moment after the program was started again.
+            return Duration::ZERO;
+        }
         // Writing into mapped memory changes the time without the kernel or us noticing
         let is_old = || SystemTime::now().duration_since(system_time(meta.mtime)).is_ok_and(|age| age > self.ttl);
         if self.direct.load(Ordering::Relaxed) && meta.is_file() && !is_old() { TTL_SHORT } else { self.ttl }
@@ -401,6 +402,11 @@ fn would_wait<T>(result: &io::Result<T>) -> bool {
 
 fn is_missing<T>(result: &io::Result<T>) -> bool {
     result.as_ref().is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
+}
+
+/// Whether a program in this file runs with the rights of its owner or group
+fn gives_rights(meta: &Meta) -> bool {
+    meta.is_file() && meta.mode & 0o6000 != 0
 }
 
 fn direct_id(direct: &Direct) -> u32 {

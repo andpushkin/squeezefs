@@ -14,6 +14,10 @@ use rustix::ioctl::opcode;
 use rustix::thread::{CapabilitySet, capabilities, set_capabilities};
 
 const NEEDED: CapabilitySet = CapabilitySet::SYS_ADMIN;
+/// What root has and must not have here. The kernel keeps the rights of the one who hands over a
+/// file, and uses them for all that programs write to it. With this one, the filesystem below would
+/// not take the set-user-ID bit away when somebody writes to a program.
+const HARMFUL: CapabilitySet = CapabilitySet::FSETID;
 
 /// Whether the kernel would let us
 pub fn is_allowed() -> bool {
@@ -23,15 +27,16 @@ pub fn is_allowed() -> bool {
 /// Runs `call` with the capability. Capabilities belong to a thread, so no other one gets it.
 fn with_capability<T>(call: impl FnOnce() -> T) -> io::Result<T> {
     let before = capabilities(None)?;
-    if before.effective.contains(NEEDED) {
+    let mut during = before;
+    during.effective |= NEEDED;
+    during.effective -= HARMFUL;
+    if during.effective == before.effective {
         return Ok(call());
     }
-    let mut raised = before;
-    raised.effective |= NEEDED;
-    set_capabilities(None, raised)?;
+    set_capabilities(None, during)?;
     let result = call();
-    // Going on with too many rights would be worse than ending
-    set_capabilities(None, before).expect("cannot give up a capability");
+    // Going on with other rights would be worse than ending
+    set_capabilities(None, before).expect("cannot set the capabilities back");
     Ok(result)
 }
 

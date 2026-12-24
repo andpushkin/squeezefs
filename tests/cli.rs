@@ -3,7 +3,7 @@
 mod common;
 
 use std::fs::{self, File, OpenOptions};
-use std::io::{ErrorKind, Write};
+use std::io::{BufRead, BufReader, ErrorKind, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{FileExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -392,6 +392,71 @@ fn kernel_uses_plain_files_itself() {
     assert!(fs::read(&path).unwrap() == expected);
 }
 
+/// Runs a script as somebody who is neither the owner of a file nor root.
+fn as_other(folder: &Path, script: &str) -> Command {
+    let mut command = Command::new("setpriv");
+    command
+        .args(["--reuid=65534", "--regid=65534", "--clear-groups", "sh", "-c", script])
+        // They may not be allowed to go through the folders above
+        .current_dir(folder);
+    command
+}
+
+#[test]
+fn files_that_others_can_write_are_direct_too() {
+    if !rustix::process::geteuid().is_root() {
+        return skip("needs root");
+    }
+    let source = test_dir();
+    let can_be_direct = can_be_direct(source.path());
+    fs::set_permissions(source.path(), fs::Permissions::from_mode(0o755)).unwrap();
+    // A program that tells with whose rights it runs
+    let path = source.path().join("cat");
+    fs::write(&path, fs::read("/usr/bin/cat").unwrap()).unwrap();
+    // The usual rights of new files on many distributions, but for everybody
+    let set = fs::set_permissions(&path, fs::Permissions::from_mode(0o777));
+    let mode = || fs::metadata(&path).unwrap().permissions().mode() & 0o7777;
+    if set.is_err() || mode() != 0o777 || std::os::unix::fs::chown(&path, Some(1000), Some(1000)).is_err() {
+        return skip("no permissions here");
+    }
+    let daemon = Daemon::start(&["--allow-other", "-o", "suid"], source.path());
+    let user = || {
+        let output = as_other(source.path(), "./cat /proc/self/status").output().unwrap();
+        let status = String::from_utf8(output.stdout).unwrap();
+        let ids = status.lines().find_map(|line| line.strip_prefix("Uid:")).unwrap();
+        ids.split_whitespace().nth(1).unwrap().to_string()
+    };
+
+    // Has it open while it gets the right to run as its owner
+    let mut other = as_other(source.path(), "exec 3>>cat; echo open; read -r line; echo evil >&3; exec 3>&-; echo done")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let (mut to, from) = (other.stdin.take().unwrap(), other.stdout.take().unwrap());
+    let mut lines = BufReader::new(from).lines();
+    assert_eq!(lines.next().unwrap().unwrap(), "open");
+    let file = File::options().append(true).open(&path).unwrap();
+    let mut same = file.try_clone().unwrap();
+    same.write_all(b"first").unwrap();
+    let direct = works_without(&daemon, move || same.write_all(&[1; 100_000]).unwrap());
+    if can_be_direct {
+        assert!(direct, "had to ask");
+    }
+    // Old, so that the kernel may remember its attributes for long
+    file.set_modified(SystemTime::now() - Duration::from_secs(1000)).unwrap();
+    drop(file);
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o6777)).unwrap();
+    assert_eq!(mode(), 0o6777);
+    writeln!(to, "write").unwrap();
+    assert_eq!(lines.next().unwrap().unwrap(), "done");
+    assert!(other.wait().unwrap().success());
+    assert_eq!(user(), "65534", "runs with the rights of the owner after somebody else wrote to it");
+    assert_eq!(mode(), 0o777);
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o6777)).unwrap();
+    assert_eq!(user(), "1000", "the test does not notice anything otherwise");
+}
+
 #[test]
 fn rights_go_when_others_write() {
     if !rustix::process::geteuid().is_root() {
@@ -400,32 +465,21 @@ fn rights_go_when_others_write() {
     let source = test_dir();
     let _daemon = Daemon::start(&["--allow-other"], source.path());
     let path = source.path().join("program");
-    // Somebody who may write to the file, but is neither the owner nor root
-    let as_other = |script: &str| {
-        let done = Command::new("setpriv")
-            .args(["--reuid=65534", "--regid=65534", "--clear-groups", "sh", "-c", script, "sh"])
-            // They may not be allowed to go through the folders above
-            .arg("program")
-            .current_dir(source.path())
-            .status()
-            .unwrap();
-        assert!(done.success(), "{script}");
-    };
     let mode = || fs::metadata(&path).unwrap().permissions().mode() & 0o7777;
     fs::set_permissions(source.path(), fs::Permissions::from_mode(0o755)).unwrap();
     for script in [
-        "echo more >> \"$1\"",
-        ": > \"$1\"",
-        "truncate -s 10 \"$1\"",
-        "fallocate -l 100000 \"$1\"",
-        "dd if=/dev/zero of=\"$1\" bs=4096 count=3 conv=notrunc 2>/dev/null",
+        "echo more >> program",
+        ": > program",
+        "truncate -s 10 program",
+        "fallocate -l 100000 program",
+        "dd if=/dev/zero of=program bs=4096 count=3 conv=notrunc 2>/dev/null",
     ] {
         fs::write(&path, text(20_000)).unwrap();
         let set = fs::set_permissions(&path, fs::Permissions::from_mode(0o6777));
         if set.is_err() || mode() != 0o6777 {
             return skip("no permissions here");
         }
-        as_other(script);
+        assert!(as_other(source.path(), script).status().unwrap().success(), "{script}");
         assert_eq!(mode(), 0o777, "{script}");
     }
 }
