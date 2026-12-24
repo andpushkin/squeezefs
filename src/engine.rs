@@ -1200,11 +1200,10 @@ impl Engine {
         &self.urgent
     }
 
-    /// Compresses a file from the queue, once `go_on` lets it.
+    /// Compresses a file from the queue.
     pub fn work_on(&self, ino: u64, go_on: &mut (dyn FnMut() -> bool + Send)) -> io::Result<Outcome> {
         self.working.fetch_add(1, Ordering::Relaxed);
-        // While it waits here it still counts as a file that is not done
-        let result = if go_on() { self.compress_with(&self.crew, ino, go_on) } else { Ok(Outcome::Changed) };
+        let result = self.compress_with(&self.crew, ino, go_on);
         self.working.fetch_sub(1, Ordering::Relaxed);
         self.unpin(ino);
         result

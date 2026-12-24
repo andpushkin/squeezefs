@@ -1,7 +1,7 @@
 //! Files that wait to be compressed.
 
 use std::collections::{BTreeSet, HashMap};
-use std::sync::{Condvar, Mutex};
+use std::sync::{Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 #[derive(Default)]
@@ -39,6 +39,18 @@ impl Queue {
 
     /// Takes the next file that is due, waits for it at most this long.
     pub fn next(&self, timeout: Duration) -> Option<u64> {
+        let (mut waiting, ino) = self.wait_for_due(timeout)?;
+        waiting.order.pop_first();
+        waiting.due.remove(&ino);
+        Some(ino)
+    }
+
+    /// The same, but leaves the file here. So `next` can find another one or none afterwards.
+    pub fn wait(&self, timeout: Duration) -> bool {
+        self.wait_for_due(timeout).is_some()
+    }
+
+    fn wait_for_due(&self, timeout: Duration) -> Option<(MutexGuard<'_, Waiting>, u64)> {
         let end = Instant::now() + timeout;
         let mut waiting = self.waiting.lock().unwrap();
         while !waiting.stop {
@@ -47,9 +59,7 @@ impl Queue {
             if let Some((due, ino)) = first
                 && due <= now
             {
-                waiting.order.pop_first();
-                waiting.due.remove(&ino);
-                return Some(ino);
+                return Some((waiting, ino));
             }
             if now >= end {
                 break;
@@ -100,6 +110,8 @@ mod tests {
         assert_eq!(queue.len(), 2);
         assert_eq!(queue.next(Duration::ZERO), None);
         assert_eq!(queue.due(5), 0);
+        assert!(queue.wait(Duration::from_secs(5)));
+        assert_eq!(queue.len(), 2, "still there");
         assert_eq!(queue.next(Duration::from_secs(5)), Some(2));
         assert_eq!(queue.next(Duration::from_secs(5)), Some(1));
         assert_eq!(queue.len(), 0);

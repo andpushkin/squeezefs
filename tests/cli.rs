@@ -185,6 +185,45 @@ fn status_and_compress() {
 }
 
 #[test]
+fn compressed_by_hand_while_waiting_for_an_idle_processor() {
+    let dir = test_dir();
+    let dir = dir.path();
+    // Never idle enough
+    let _daemon = Daemon::start(&["--delay=0", "--idle-threshold=0"], dir);
+    fs::write(dir.join("a"), text(1_000_000)).unwrap();
+    let status = || ok(run(&["status"], &[dir]));
+    wait_until("closed", || status().contains("Waiting: 1 file\n"));
+    std::thread::sleep(Duration::from_millis(300)); // Now it is due
+    assert!(status().contains("Waiting: 1 file\n"), "{}", status());
+    assert_eq!(ok(run(&["compress"], &[dir])), "Compressed 1 of 1 file\n");
+    assert!(status().contains("Waiting: 0 files\n"), "{}", status());
+}
+
+#[test]
+fn waits_for_one_that_was_just_unmounted() {
+    let dir = test_dir();
+    let for_a_while = || {
+        let held = File::open(dir.path()).unwrap();
+        rustix::fs::flock(&held, rustix::fs::FlockOperation::LockExclusive).unwrap();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(500));
+            drop(held);
+        })
+    };
+    fs::write(dir.path().join("file"), "content").unwrap();
+    let held = for_a_while();
+    ok(run(&[], &[dir.path()]));
+    held.join().unwrap();
+    let mounted = Mounted(dir.path().to_owned());
+    assert_eq!(fs::read(dir.path().join("file")).unwrap(), b"content");
+    drop(mounted);
+    ok(run(&["decompress"], &[dir.path()]));
+    let held = for_a_while();
+    ok(run(&["decompress"], &[dir.path()]));
+    held.join().unwrap();
+}
+
+#[test]
 fn commands_need_a_mount() {
     let dir = test_dir();
     fs::write(dir.path().join("file"), "x").unwrap();

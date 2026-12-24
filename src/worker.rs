@@ -55,6 +55,7 @@ fn run(engine: &Engine, idle_threshold: f64) {
     };
     let help = || {
         while !engine.crew().is_crowded()
+            && go_on()
             && let Some(ino) = queue.next(Duration::ZERO)
         {
             work(ino);
@@ -68,11 +69,16 @@ fn run(engine: &Engine, idle_threshold: f64) {
                 saved = Instant::now();
             }
             let wait = if engine.has_unsaved_lists() || engine.has_unsure_folders() { SAVE_LISTS } else { LOOK };
-            let Some(ino) = queue.next(wait) else {
+            if !queue.wait(wait) {
                 let _place = engine.crew().join();
                 engine.check_folders(&mut { go_on });
                 continue;
-            };
+            }
+            // Until then it stays in the queue: somebody may use it, or compress it without waiting
+            if !go_on() {
+                continue;
+            }
+            let Some(ino) = queue.next(Duration::ZERO) else { continue };
             let _ = (0..queue.due(crew::processors())).all(|_| engine.crew().hire(scope, help));
             work(ino);
         }
