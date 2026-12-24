@@ -115,6 +115,7 @@ jobs:
     timeout-minutes: 10
     permissions:
       contents: write
+      actions: write
     steps:
       - uses: actions/checkout@v7
       - name: The tag must be the version in Cargo.toml
@@ -125,5 +126,10 @@ jobs:
           merge-multiple: true
       - run: cd dist && sha256sum -- * >SHA256SUMS && cat SHA256SUMS
       - run: gh release create "$GITHUB_REF_NAME" dist/* --generate-notes --verify-tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+      # A release that is made with this token does not start other workflows by itself
+      - name: Put the new packages into the apt repository
+        run: gh workflow run pages.yml --ref main
         env:
           GH_TOKEN: ${{ github.token }}

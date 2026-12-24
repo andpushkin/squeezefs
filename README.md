@@ -13,12 +13,24 @@ only needs to store files and folders.
 
 ## Install
 
-Each [release](https://github.com/andpushkin/squeezefs/releases) has packages for
-x86-64 and arm64:
+On Debian 11, Ubuntu 22.04 and later, on x86-64 and arm64, add the
+[apt repository](https://andpushkin.github.io/squeezefs/apt/):
+
+```sh
+curl -fsSL https://andpushkin.github.io/squeezefs/apt/squeezefs.gpg | sudo tee /usr/share/keyrings/squeezefs.gpg >/dev/null
+curl -fsSL https://andpushkin.github.io/squeezefs/apt/squeezefs.sources | sudo tee /etc/apt/sources.list.d/squeezefs.sources >/dev/null
+sudo apt update && sudo apt install squeezefs
+```
+
+From then on it is updated with the rest of the system. To remove both:
+`sudo apt remove squeezefs && sudo rm /etc/apt/sources.list.d/squeezefs.sources /usr/share/keyrings/squeezefs.gpg`.
+
+For others, each [release](https://github.com/andpushkin/squeezefs/releases) has
+packages for x86-64 and arm64:
 
 | | |
 |---|---|
-| Debian 11, Ubuntu 22.04 and later | `sudo apt install ./squeezefs_*.deb` |
+| Debian, Ubuntu without the repository | `sudo apt install ./squeezefs_*.deb` |
 | Fedora, RHEL 8 and later | `sudo dnf install ./squeezefs-*.rpm` |
 | Arch Linux | `sudo pacman -U squeezefs-*.pkg.tar.zst` |
 | Alpine | `sudo apk add --allow-untrusted ./squeezefs_*.apk` |
@@ -205,6 +217,7 @@ WITH_CAPABILITY=1 tests/any-fs.sh # the same while the kernel uses plain files i
 SQUEEZEFS_STRESS_SECONDS=600 cargo test --test stress
 packaging/build.sh                # all packages for this processor, uses docker
 packaging/test.sh                 # installs and uses them on several distributions
+packaging/apt-repo.sh DIR *.deb   # a signed apt repository, as on the website
 ```
 
 CI runs them on ext4, btrfs, xfs, f2fs, vfat, exfat, tmpfs and overlay, on x86-64

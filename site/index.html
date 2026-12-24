@@ -98,19 +98,22 @@ squeezefs decompress ~/data     <i># unmounted: back to plain files, for good</i
 
 <section class="band pale" id="install">
   <h2>Install</h2>
-  <p>With Rust, from the source. squeezefs also needs <code>fuse3</code> from your distribution.</p>
-<pre class="after" tabindex="0"><code>cargo install --git https://github.com/andpushkin/squeezefs</code></pre>
-  <p class="after">Each <a href="https://github.com/andpushkin/squeezefs/releases">release</a> comes with packages for x86-64 and arm64:</p>
+  <p>On Debian 11, Ubuntu 22.04 and later, add the <a href="apt/">apt repository</a>. Then squeezefs is updated with the rest of the system.</p>
+<pre class="after" tabindex="0"><code>curl -fsSL https://andpushkin.github.io/squeezefs/apt/squeezefs.gpg | sudo tee /usr/share/keyrings/squeezefs.gpg &gt;/dev/null
+curl -fsSL https://andpushkin.github.io/squeezefs/apt/squeezefs.sources | sudo tee /etc/apt/sources.list.d/squeezefs.sources &gt;/dev/null
+sudo apt update &amp;&amp; sudo apt install squeezefs</code></pre>
+  <p class="after">For other distributions, each <a href="https://github.com/andpushkin/squeezefs/releases">release</a> has packages for x86-64 and arm64:</p>
   <table class="packages after">
     <thead><tr><th>Distribution</th><th>After downloading</th></tr></thead>
     <tbody>
-      <tr><th>Debian 11, Ubuntu 22.04 and later</th><td><code>sudo apt install ./squeezefs_*.deb</code></td></tr>
       <tr><th>Fedora, RHEL 8 and later</th><td><code>sudo dnf install ./squeezefs-*.rpm</code></td></tr>
       <tr><th>Arch Linux</th><td><code>sudo pacman -U squeezefs-*.pkg.tar.zst</code></td></tr>
       <tr><th>Alpine</th><td><code>sudo apk add --allow-untrusted ./squeezefs_*.apk</code></td></tr>
       <tr><th>Any other</th><td>The <code>.tar.gz</code> has one program that needs no libraries</td></tr>
     </tbody>
   </table>
+  <p class="after">Or with Rust, from the source. Then you also need <code>fuse3</code> from your distribution.</p>
+<pre class="after" tabindex="0"><code>cargo install --git https://github.com/andpushkin/squeezefs</code></pre>
 </section>
 
 <section class="band" id="fstab">

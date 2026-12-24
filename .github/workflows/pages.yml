@@ -1,9 +1,16 @@
 name: Page
 
+# The website, and in apt/ a repository with the packages of the newest release. Publishing replaces
+# everything, so both are always built together.
+#
+# The secret REPO_SIGNING_KEY is an armored secret gpg key without a passphrase. Everybody who
+# installed from the repository trusts its public key, so a new one makes their updates fail.
+
 on:
   push:
     branches: [main]
-    paths: [site/**, .github/workflows/pages.yml]
+    paths: [site/**, packaging/apt-repo.sh, .github/workflows/pages.yml]
+  # By ci.yml after each release, or by hand
   workflow_dispatch:
 
 permissions:
@@ -23,6 +30,23 @@ jobs:
       url: ${{ steps.deployment.outputs.page_url }}
     steps:
       - uses: actions/checkout@v7
+      - name: Build the apt repository
+        run: |
+          sudo apt-get update && sudo apt-get install -y apt-utils
+          printf '%s\n' "$REPO_SIGNING_KEY" | gpg --batch --import
+          gh release download --pattern '*.deb' --dir debs
+          packaging/apt-repo.sh site/apt debs/*.deb
+        env:
+          REPO_SIGNING_KEY: ${{ secrets.REPO_SIGNING_KEY }}
+          GH_TOKEN: ${{ github.token }}
+      - name: Install from it before anybody else does
+        run: |
+          echo "deb [signed-by=$PWD/site/apt/squeezefs.gpg] file:$PWD/site/apt stable main" |
+            sudo tee /etc/apt/sources.list.d/squeezefs.list
+          sudo apt-get update
+          sudo apt-get install -y squeezefs
+          apt-cache policy squeezefs
+          squeezefs --version
       - uses: actions/configure-pages@v6
       - uses: actions/upload-pages-artifact@v5
         with:
