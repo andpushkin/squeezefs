@@ -109,7 +109,16 @@ it is wrapped in a compressed file on close, so it reads back unchanged.
   compression began. The parent directory keeps its modification time.
 - Where a file cannot be swapped (hard links made outside, a read-only folder,
   or an owner we cannot restore), unpacking rewrites it in place. That is the one
-  case that is not crash-safe.
+  case that is not crash-safe, so nothing may be lost there:
+  - What needs more room is written first, behind the old content. If the disk is
+    full, that is cut off again, and the file is as it was. Copy-on-write
+    filesystems such as btrfs need room for the rest too, so there it can still
+    fail halfway if the disk is just full enough. This was seen in tests.
+  - The header is written last. Until then the file says that it is compressed,
+    so reading it gives an error and not a mix.
+  - Until the end, the content also exists as `saved-…-<name>` in the `.squzefs`
+    folder. If something fails halfway, it stays there, and nothing but removing
+    the folder itself deletes it.
 - Linking a compressed file unpacks it first: hard-linked files stay plain.
 - One squeezefs per source: `flock` on the source directory.
 

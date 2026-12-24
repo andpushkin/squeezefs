@@ -75,6 +75,9 @@ run() {
     [ -z "${AS_ROOT:-}" ] || as=("${sudo[@]}" env "SQUEEZEFS_STRESS_SECONDS=${SQUEEZEFS_STRESS_SECONDS:-5}")
     for test in "${tests[@]}"; do
         "${as[@]}" env "${settings[@]}" "SQUEEZEFS_TEST_DIR=$work/$fs" timeout 300 "$test" --nocapture || failed=1
+        # These fill the disk, so they run after the others and one at a time
+        "${as[@]}" env "${settings[@]}" "SQUEEZEFS_TEST_DIR=$work/$fs" timeout 300 \
+            "$test" --ignored --nocapture --test-threads=1 || failed=1
     done >"$work/$fs.log" 2>&1
     return $failed
 }
@@ -95,6 +98,7 @@ for fs in "${!jobs[@]}"; do
     count=$(awk '/^test result:/ { n += $4 } END { print n + 0 }' "$work/$fs.log")
     echo "$fs: $verdict, $count tests"
     grep -h '^skipped' "$work/$fs.log" | sort | uniq -c | sed 's/^ */    /' || true
+    grep -ho 'room for .*' "$work/$fs.log" | sed 's/^/    /' || true
     [ $verdict = passed ] || grep -hE 'panicked|FAILED|left:|right:|error' -A2 "$work/$fs.log" | head -60
 done
 exit $result

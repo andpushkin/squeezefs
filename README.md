@@ -109,8 +109,13 @@ Without squeezefs, `zstd -dc < file` unpacks it.
 ## Safety
 
 - If the power fails while a file is compressed or unpacked, the file is there
-  as it was before or after, never a mix. One exception: if a file was given another hard link outside the mount, or its
-  folder is read-only, changing it unpacks it in place.
+  as it was before or after, never a mix. The same if the disk gets full.
+- One exception: a compressed file that was given another hard link outside the
+  mount, that is in a read-only folder, or whose owner cannot be set is unpacked
+  in place when it is changed. If the power fails during that, the file can be
+  damaged, and on btrfs, rarely, also if the disk gets full. Then its whole
+  content is in `.squzefs/saved-…-<name>` in the same folder of the source
+  directory, and a warning says so when the folder is next used.
 - Every piece has a checksum. Damage is an I/O error, never wrong data.
 - **Do not change the source directory from outside while it is mounted.** When
   it is mounted over itself, nobody can by accident.

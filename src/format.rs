@@ -78,6 +78,54 @@ pub fn read_up_to(file: &File, buf: &mut [u8], offset: u64) -> io::Result<usize>
     Ok(done)
 }
 
+/// Why a file could not be overwritten
+#[derive(Debug)]
+pub struct NotOverwritten {
+    pub error: io::Error,
+    /// It has neither the old nor the new content. Otherwise it is as it was, except for its times.
+    pub damaged: bool,
+}
+
+/// Gives a file the content of another one without replacing it, durably.
+pub fn overwrite(from: &File, to: &File) -> Result<(), NotOverwritten> {
+    let copy = |start: u64, end: u64| -> io::Result<()> {
+        let mut buf = vec![0; CHUNK];
+        let mut at = start;
+        while at < end {
+            let len = (end - at).min(CHUNK as u64) as usize;
+            if read_up_to(from, &mut buf[..len], at)? < len {
+                return Err(io::ErrorKind::UnexpectedEof.into());
+            }
+            to.write_all_at(&buf[..len], at)?;
+            at += len as u64;
+        }
+        Ok(())
+    };
+    let unchanged = |error| NotOverwritten { error, damaged: false };
+    let new = from.metadata().map_err(unchanged)?.len();
+    let old = to.metadata().map_err(unchanged)?.len();
+    // The disk may be full. So what needs more room comes first, behind the old content. Only
+    // copy-on-write filesystems need some for the rest too.
+    if new > old
+        && let Err(error) = copy(old, new).and_then(|()| to.sync_data())
+    {
+        return Err(NotOverwritten { error, damaged: to.set_len(old).is_err() });
+    }
+    // The header comes last. Until then a compressed file says that it is one, so that whoever
+    // reads it gets an error and not a mix.
+    let header = HEADER_LEN as u64;
+    let rest = || {
+        copy(header, new.min(old))?;
+        if new < old {
+            to.set_len(new)?;
+        }
+        to.sync_data()?;
+        copy(0, new.min(header))?;
+        to.sync_data()
+    };
+    rest().map_err(|error| NotOverwritten { error, damaged: true })
+}
+
 /// Writes a compressed copy of `src` to the empty file `dst`.
 ///
 /// `go_on` is asked before every piece and may wait.
@@ -369,6 +417,7 @@ pub fn same_content(src: &File, reader: &Reader, go_on: &mut dyn FnMut() -> bool
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rustix::fs::{MemfdFlags, SealFlags, fcntl_add_seals, memfd_create};
     // The cache is shared, tests that depend on what is in it must not disturb each other
     static CACHE_TEST: Mutex<()> = Mutex::new(());
 
@@ -511,6 +560,49 @@ mod tests {
         let out = Command::new("zstd").arg("-dc").stdin(Stdio::from(packed)).output().unwrap();
         assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
         assert!(out.stdout == content);
+    }
+
+    /// A file in memory that refuses some changes
+    fn sealed(content: &[u8], seals: SealFlags) -> File {
+        let file: File = memfd_create("test", MemfdFlags::ALLOW_SEALING).unwrap().into();
+        file.write_all_at(content, 0).unwrap();
+        fcntl_add_seals(&file, seals).unwrap();
+        file
+    }
+
+    #[test]
+    fn overwrites() {
+        let sizes = [0, 10, 32, 33, 5000, CHUNK, 3 * CHUNK + 7];
+        for (from, to) in sizes.iter().flat_map(|from| sizes.map(|to| (*from, to))) {
+            let (from, to) = (file(&text(from)), file(&vec![1; to]));
+            overwrite(&from, &to).unwrap();
+            assert!(contents(&to) == contents(&from));
+        }
+    }
+
+    #[test]
+    fn file_stays_as_it_was_if_there_is_no_room() {
+        let old = text(2 * CHUNK + 100);
+        let to = sealed(&old, SealFlags::GROW);
+        let failed = overwrite(&file(&vec![1; 5 * CHUNK]), &to).unwrap_err();
+        assert!(!failed.damaged);
+        assert!(contents(&to) == old);
+        // And it is said if it does not
+        assert!(overwrite(&file(b"short"), &sealed(&old, SealFlags::SHRINK)).unwrap_err().damaged);
+    }
+
+    #[test]
+    fn half_overwritten_file_is_not_taken_for_a_whole_one() {
+        let content = text(20 * CHUNK);
+        let to = file(&contents(&packed(&content)));
+        let stored = to.metadata().unwrap().len();
+        // The same steps up to where the header would be written
+        to.write_all_at(&content[stored as usize..], stored).unwrap();
+        assert!(Reader::open(to.try_clone().unwrap()).is_err());
+        to.write_all_at(&content[HEADER_LEN..stored as usize], HEADER_LEN as u64).unwrap();
+        assert!(Reader::open(to.try_clone().unwrap()).is_err());
+        to.write_all_at(&content[..HEADER_LEN], 0).unwrap();
+        assert!(Reader::open(to).unwrap().is_none());
     }
 
     #[test]

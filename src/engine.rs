@@ -25,7 +25,7 @@ use std::time::{Duration, Instant};
 use rustix::fs::{self as rfs, AtFlags, FileType, Mode, OFlags, RenameFlags, Timespec, Timestamps};
 use rustix::io::{Errno, ReadWriteFlags};
 
-use crate::format::{self, HEADER_LEN, Packed, Reader};
+use crate::format::{self, HEADER_LEN, NotOverwritten, Packed, Reader};
 use crate::helpers::Helpers;
 use crate::index::{Checked, Compressed, Index};
 use crate::lower::{Claim, Lower, Meta, Stamp, Temp, can_be_replaced, copy_metadata, parent};
@@ -214,6 +214,8 @@ pub struct Engine {
     cannot_tell: AtomicBool,
     /// Told when a file was swapped, because its metadata changed a little
     swapped: OnceLock<Box<dyn Fn(u64) + Send + Sync>>,
+    /// Held while a file is overwritten in place
+    rewriting: Mutex<()>,
 }
 
 /// An entry of a folder. The inode is `None` if the kernel does not know it yet.
@@ -299,6 +301,7 @@ impl Engine {
             helpers: Helpers::new(16),
             cannot_tell: AtomicBool::new(false),
             swapped: OnceLock::new(),
+            rewriting: Mutex::new(()),
         }
     }
 
@@ -421,7 +424,7 @@ impl Engine {
         let tree = self.tree.write().unwrap();
         if let (Some(node), Some(path)) = (tree.get(folder), tree.path(folder)) {
             *node.lists.lock().unwrap() = None;
-            self.lower.remove_hidden(&path);
+            self.lower.remove_hidden(&path, false);
         }
     }
 
@@ -721,24 +724,35 @@ impl Engine {
                     || is(&error, &[Errno::ACCESS, Errno::PERM, Errno::ROFS, Errno::MLINK, Errno::OPNOTSUPP]) =>
             {
                 log::debug!("rewriting a file in place: {error}");
-                let file = self.open_below(ino, None, OFlags::RDWR)?;
-                let mut buf = vec![0; format::CHUNK];
-                let mut done = 0;
-                loop {
-                    let n = format::read_up_to(&temp.file, &mut buf, done)?;
-                    if n == 0 {
-                        break;
-                    }
-                    file.write_all_at(&buf[..n], done)?;
-                    done += n as u64;
-                }
-                file.set_len(done)?;
-                let _ = rfs::futimens(&file, &times(Some(meta.atime), Some(meta.mtime)));
-                file.sync_all()?;
-                Ok(file)
+                self.rewrite(ino, temp, meta)
             }
             Err(error) => Err(error),
         }
+    }
+
+    /// Gives a file that cannot be replaced the content of the temporary file.
+    fn rewrite(&self, ino: u64, mut temp: Temp, meta: &Meta) -> io::Result<File> {
+        let file = self.open_below(ino, None, OFlags::RDWR)?;
+        let path = self.tree.read().unwrap().path(ino).ok_or(Errno::NOENT)?;
+        if temp.file.metadata()?.len() > 0 {
+            // If we do not get to the end, nothing else has the content any more
+            self.lower.save(&mut temp, path.file_name().unwrap_or_default())?;
+        }
+        let _others_wait = self.rewriting.lock().unwrap();
+        let result = format::overwrite(&temp.file, &file);
+        let _ = rfs::futimens(&file, &times(Some(meta.atime), Some(meta.mtime)));
+        result.map_err(|NotOverwritten { error, damaged }| {
+            if damaged {
+                let saved = temp.leave();
+                log::error!(
+                    "{} is damaged, it could not be overwritten: {error}. Its content is in {}",
+                    path.display(),
+                    saved.display()
+                );
+            }
+            error
+        })?;
+        Ok(file)
     }
 
     /// Unpacks the file if it is compressed. With `empty` its content is not needed any more.
@@ -989,12 +1003,31 @@ impl Engine {
                     Err(error) => error,
                 },
             };
-            // This waits for the end of the rewriting
-            match self.backing(ino) {
-                Ok(now) if !Arc::ptr_eq(&now, backing) => *backing = now,
-                _ => return Err(error),
-            }
+            *backing = self.successor(ino, backing).ok_or(error)?;
         }
+    }
+
+    /// What took the place of an open file that we cannot read any more, if anything did
+    fn successor(&self, ino: u64, old: &Arc<Backing>) -> Option<Arc<Backing>> {
+        let node = self.node(ino).ok()?;
+        // This waits for the end of the rewriting
+        let mut state = lock(&node).ok()?;
+        let now = state.backing.clone()?;
+        if !Arc::ptr_eq(&now, old) {
+            return Some(now);
+        }
+        // If somebody made a hard link outside while we were mounted, the other name can be another
+        // inode to us, and the file was rewritten through that.
+        let Data::Packed(reader) = &old.data else { return None };
+        let _end = self.rewriting.lock().unwrap();
+        let file = reader.file().try_clone().ok()?;
+        if format::logical_size(&file).ok()?.is_some() || file.metadata().ok()?.len() != reader.size() {
+            return None;
+        }
+        let plain = Arc::new(Backing::plain(file));
+        state.backing = Some(plain.clone());
+        state.known = None;
+        Some(plain)
     }
 
     pub fn read(&self, ino: u64, buf: &mut [u8], offset: u64) -> io::Result<usize> {
@@ -2165,6 +2198,75 @@ mod tests {
                 done.store(true, Ordering::Relaxed);
                 opened.unwrap();
             });
+        }
+    }
+
+    #[test]
+    fn other_name_is_read_after_rewriting_in_place() {
+        let m = new();
+        if !m.supports_links() {
+            return;
+        }
+        let content = text(100 * format::CHUNK);
+        let ino = m.put_compressed("file", &content);
+        fs::hard_link(m.dir.path().join("file"), m.dir.path().join("made outside")).unwrap();
+        // Nobody looked up the first name since then, so we do not know that it is the same file
+        let other = m.find("made outside");
+        assert_ne!(ino, other);
+        m.engine.open(other, false, false).unwrap();
+        m.engine.open(ino, true, false).unwrap();
+        for piece in [99, 0, 50] {
+            let mut buf = [0; 1000];
+            let at = piece * format::CHUNK;
+            assert_eq!(m.engine.read(other, &mut buf, at as u64).unwrap(), buf.len());
+            assert!(buf[..] == content[at..][..buf.len()]);
+        }
+        let hidden = m.dir.path().join(".squzefs");
+        let names = fs::read_dir(hidden).unwrap().map(|entry| entry.unwrap().file_name());
+        assert_eq!(names.filter(|name| name != "compressed" && name != "checked").count(), 0, "nothing is left over");
+    }
+
+    /// Needs a small disk for itself, see any-fs.sh.
+    #[test]
+    #[ignore = "fills the disk"]
+    fn full_disk_does_not_destroy_a_file() {
+        let content = text(100 * format::CHUNK);
+        let len = content.len() as u64;
+        // So much is free when the temporary file is there as well
+        for room in [0, len / 4, len / 2, len - (1 << 20), len - (1 << 19), len, 2 * len] {
+            let m = new();
+            if !m.supports_links() {
+                return;
+            }
+            m.put_compressed("file", &content);
+            fs::hard_link(m.dir.path().join("file"), m.dir.path().join("made outside")).unwrap();
+            let m = m.again();
+            let ino = m.find("file");
+            let time = fs::metadata(m.dir.path().join("file")).unwrap().modified().unwrap();
+            let disk = rfs::statvfs(m.dir.path()).unwrap();
+            let free = disk.f_bavail * disk.f_frsize;
+            assert!(free < 2 << 30, "this disk is too large to be filled");
+            let filler = File::create(m.dir.path().join("filler")).unwrap();
+            rfs::fallocate(&filler, rfs::FallocateFlags::empty(), 0, free - len - room).unwrap();
+            filler.sync_all().unwrap();
+
+            let opened = m.engine.open(ino, true, false);
+            fs::remove_file(m.dir.path().join("filler")).unwrap();
+            assert_eq!(fs::metadata(m.dir.path().join("file")).unwrap().modified().unwrap(), time);
+            let m = m.after_crash();
+            let ino = m.find("file");
+            let hidden = fs::read_dir(m.dir.path().join(".squzefs")).unwrap().map(|entry| entry.unwrap().path());
+            let saved: Vec<_> = hidden.filter(|path| path.to_string_lossy().contains("saved-")).collect();
+            println!("room for {room} of {len}: {:?}, saved: {}", opened.as_ref().err(), saved.len());
+            match &saved[..] {
+                [] => assert!(m.get(ino) == content),
+                [saved] => {
+                    assert!(opened.is_err());
+                    assert!(fs::read(saved).unwrap() == content);
+                    assert!(m.engine.open(ino, false, false).is_err(), "an error and not a mix");
+                }
+                _ => panic!("{saved:?}"),
+            }
         }
     }
 

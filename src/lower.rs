@@ -18,6 +18,8 @@ pub type Time = (i64, u32);
 /// The folder with our lists and temporary files in each folder
 pub const HIDDEN: &str = ".squzefs";
 const TEMP: &str = "tmp-";
+/// The content of a file that is being overwritten, or could not be. Is not removed as a leftover.
+const SAVED: &str = "saved-";
 /// What `statfs` says of a FUSE filesystem
 const FUSE: u32 = 0x6573_5546;
 
@@ -126,12 +128,20 @@ pub struct Temp<'a> {
     pub file: File,
     lower: &'a Lower,
     path: PathBuf,
-    moved: bool,
+    stays: bool,
+}
+
+impl Temp<'_> {
+    /// Does not remove it, returns where it is.
+    pub fn leave(mut self) -> PathBuf {
+        self.stays = true;
+        self.path.clone()
+    }
 }
 
 impl Drop for Temp<'_> {
     fn drop(&mut self) {
-        if !self.moved {
+        if !self.stays {
             let _ = fs::unlinkat(&self.lower.root, &self.path, AtFlags::empty());
         }
     }
@@ -154,7 +164,7 @@ impl Lower {
         let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default();
         let mut lower = Lower {
             root,
-            run: format!("{TEMP}{}-{:x}-", std::process::id(), now.as_nanos()),
+            run: format!("{}-{:x}-", std::process::id(), now.as_nanos()),
             temps: AtomicU64::new(0),
             case_insensitive: false,
         };
@@ -170,7 +180,7 @@ impl Lower {
         }
         let found = self.stat(Path::new(&HIDDEN.to_uppercase())).is_ok();
         if !existed {
-            self.remove_hidden(here);
+            self.remove_hidden(here, false);
         }
         found
     }
@@ -258,16 +268,31 @@ impl Lower {
     /// A new file in the hidden folder of a folder, which must exist
     pub fn temp(&self, folder: &Path) -> io::Result<Temp<'_>> {
         let number = self.temps.fetch_add(1, Ordering::Relaxed);
-        let path = folder.join(HIDDEN).join(format!("{}{number}", self.run));
+        let path = folder.join(HIDDEN).join(format!("{TEMP}{}{number}", self.run));
         let flags = OFlags::RDWR | OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC;
         let file = fs::openat(&self.root, &path, flags, Mode::RUSR | Mode::WUSR)?.into();
-        Ok(Temp { file, lower: self, path, moved: false })
+        Ok(Temp { file, lower: self, path, stays: false })
+    }
+
+    /// Gives a temporary file a name that stays after a crash, durably. `name` is the file that it
+    /// is for.
+    pub fn save(&self, temp: &mut Temp, name: &OsStr) -> io::Result<()> {
+        // A name can have 255 bytes
+        let name = name.to_string_lossy();
+        let end = (0..=150).rev().find(|end| name.is_char_boundary(*end)).unwrap_or(0);
+        let number = self.temps.fetch_add(1, Ordering::Relaxed);
+        let hidden = parent(&temp.path);
+        let path = hidden.join(format!("{SAVED}{}{number}-{}", self.run, &name[..end]));
+        temp.file.sync_all()?;
+        fs::renameat(&self.root, &temp.path, &self.root, &path)?;
+        temp.path = path;
+        self.sync_folder(parent(&temp.path))
     }
 
     /// Puts a temporary file in the place of another file. The folder keeps its times.
     pub fn swap_in(&self, temp: &mut Temp, path: &Path) -> io::Result<()> {
         self.keep_times(parent(path), || Ok(fs::renameat(&self.root, &temp.path, &self.root, path)?))?;
-        temp.moved = true;
+        temp.stays = true;
         Ok(())
     }
 
@@ -284,9 +309,17 @@ impl Lower {
     pub fn clean_hidden(&self, folder: &Path) {
         let hidden = folder.join(HIDDEN);
         for (name, _) in self.list(&hidden).unwrap_or_default() {
-            let name_bytes = name.as_bytes();
-            if name_bytes.starts_with(TEMP.as_bytes()) && !name_bytes.starts_with(self.run.as_bytes()) {
-                let _ = fs::unlinkat(&self.root, hidden.join(name), AtFlags::empty());
+            let is_old = |kind: &str| {
+                let rest = name.as_bytes().strip_prefix(kind.as_bytes());
+                rest.is_some_and(|rest| !rest.starts_with(self.run.as_bytes()))
+            };
+            if is_old(TEMP) {
+                let _ = fs::unlinkat(&self.root, hidden.join(&name), AtFlags::empty());
+            } else if is_old(SAVED) {
+                log::warn!(
+                    "a file was not completely overwritten. If it is damaged, its content is in {}, otherwise delete that",
+                    hidden.join(&name).display()
+                );
             }
         }
     }
@@ -303,12 +336,15 @@ impl Lower {
         }
     }
 
-    /// Removes the hidden folder and everything in it.
-    pub fn remove_hidden(&self, folder: &Path) {
+    /// Removes the hidden folder and everything in it. If there is saved content of a file, that
+    /// stays, unless `also_saved`.
+    pub fn remove_hidden(&self, folder: &Path, also_saved: bool) {
         let hidden = folder.join(HIDDEN);
         let Ok(names) = self.list(&hidden) else { return };
         for (name, _) in names {
-            let _ = fs::unlinkat(&self.root, hidden.join(name), AtFlags::empty());
+            if also_saved || !name.as_bytes().starts_with(SAVED.as_bytes()) {
+                let _ = fs::unlinkat(&self.root, hidden.join(name), AtFlags::empty());
+            }
         }
         let _ = self.keep_times(folder, || Ok(fs::unlinkat(&self.root, &hidden, AtFlags::REMOVEDIR)?));
     }
@@ -329,7 +365,7 @@ impl Lower {
     pub fn remove_hidden_if_alone(&self, folder: &Path) -> io::Result<bool> {
         let alone = self.list(folder)?.iter().all(|(name, _)| self.is_hidden(name));
         if alone {
-            self.remove_hidden(folder);
+            self.remove_hidden(folder, true);
         }
         Ok(alone)
     }
@@ -553,6 +589,37 @@ mod tests {
         assert!(hidden.join("compressed").exists());
         assert_eq!(fs::read_dir(&hidden).unwrap().count(), 2, "the temporary file in use stays");
         drop(mine);
+    }
+
+    #[test]
+    fn saved_content_is_no_leftover() {
+        let dir = test_dir();
+        let hidden = dir.path().join("sub").join(HIDDEN);
+        fs::create_dir(dir.path().join("sub")).unwrap();
+        let sub = Path::new("sub");
+        let count = || fs::read_dir(&hidden).unwrap().count();
+        let lower = Lower::open(dir.path()).unwrap();
+        lower.hidden_dir(sub).unwrap();
+        let save = |name: &str| {
+            let mut temp = lower.temp(sub).unwrap();
+            (&temp.file).write_all(name.as_bytes()).unwrap();
+            lower.save(&mut temp, name.as_ref()).unwrap();
+            assert_eq!(count(), 1);
+            temp
+        };
+        drop(save("file"));
+        assert_eq!(count(), 0);
+        let long = "\u{e4}".repeat(120);
+        let path = dir.path().join(save(&long).leave());
+        drop(lower);
+
+        let lower = Lower::open(dir.path()).unwrap();
+        lower.clean_hidden(sub);
+        lower.remove_hidden(sub, false);
+        assert_eq!(fs::read_to_string(path).unwrap(), long);
+        // But it goes with the folder
+        lower.remove_hidden_if_alone(sub).unwrap();
+        fs::remove_dir(dir.path().join("sub")).unwrap();
     }
 
     #[test]
