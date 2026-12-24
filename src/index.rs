@@ -103,9 +103,9 @@ fn read_list(lower: &Lower, folder: &Path, list: &str) -> Vec<u8> {
 
 fn write_list(lower: &Lower, folder: &Path, list: &str, text: &[u8]) -> io::Result<()> {
     lower.hidden_dir(folder)?;
-    let temp = lower.temp(folder)?;
+    let mut temp = lower.temp(folder)?;
     (&temp.file).write_all(text)?;
-    lower.swap_in(temp, &folder.join(HIDDEN).join(list)).map(drop)
+    lower.swap_in(&mut temp, &folder.join(HIDDEN).join(list))
 }
 
 fn format_time((seconds, nanos): Time) -> String {

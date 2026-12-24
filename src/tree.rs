@@ -7,6 +7,7 @@ use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 pub const ROOT: u64 = 1;
 
@@ -30,7 +31,7 @@ struct Node<T> {
     folded: HashMap<String, OsString>,
     /// How often the kernel looked it up and did not forget it yet
     lookups: u64,
-    pins: u64,
+    pins: AtomicU64,
     /// The key in `linked`
     id: Option<(u64, u64)>,
 }
@@ -63,7 +64,7 @@ impl<T> Tree<T> {
             children: HashMap::new(),
             folded: HashMap::new(),
             lookups: 0,
-            pins: 0,
+            pins: AtomicU64::new(0),
             id: None,
         };
         self.nodes.insert(ino, node);
@@ -112,6 +113,11 @@ impl<T> Tree<T> {
         self.find(parent, name).map(|(ino, _)| ino)
     }
 
+    /// How we spell a name, which can differ in case
+    pub fn known_name(&self, parent: u64, name: &OsStr) -> OsString {
+        self.find(parent, name).map_or_else(|| name.to_owned(), |(_, known)| known)
+    }
+
     fn attach(&mut self, ino: u64, parent: u64, name: &OsStr) {
         let Some(folder) = self.nodes.get_mut(&parent) else { return };
         folder.children.insert(name.to_owned(), ino);
@@ -147,7 +153,7 @@ impl<T> Tree<T> {
                 // Deleted: the number is free for another file once this one is closed
                 self.linked.remove(&id);
             }
-            if ino == ROOT || node.lookups > 0 || node.pins > 0 || !node.children.is_empty() {
+            if ino == ROOT || node.lookups > 0 || *node.pins.get_mut() > 0 || !node.children.is_empty() {
                 continue;
             }
             for (parent, name) in node.links.clone() {
@@ -208,15 +214,16 @@ impl<T> Tree<T> {
     }
 
     /// Keeps the inode and its path even if the kernel forgets it.
-    pub fn pin(&mut self, ino: u64) {
-        if let Some(node) = self.nodes.get_mut(&ino) {
-            node.pins += 1;
+    pub fn pin(&self, ino: u64) {
+        if let Some(node) = self.nodes.get(&ino) {
+            node.pins.fetch_add(1, Ordering::Relaxed);
         }
     }
 
     pub fn unpin(&mut self, ino: u64) {
         if let Some(node) = self.nodes.get_mut(&ino) {
-            node.pins = node.pins.saturating_sub(1);
+            let pins = node.pins.get_mut();
+            *pins = pins.saturating_sub(1);
             self.drop_unused(ino);
         }
     }

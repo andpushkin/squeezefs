@@ -220,10 +220,10 @@ impl Lower {
     }
 
     /// Puts a temporary file in the place of another file. The folder keeps its times.
-    pub fn swap_in(&self, mut temp: Temp, path: &Path) -> io::Result<File> {
+    pub fn swap_in(&self, temp: &mut Temp, path: &Path) -> io::Result<()> {
         self.keep_times(parent(path), || Ok(fs::renameat(&self.root, &temp.path, &self.root, path)?))?;
         temp.moved = true;
-        Ok(temp.file.try_clone()?)
+        Ok(())
     }
 
     /// Makes changes of names in a folder durable.
@@ -400,10 +400,10 @@ mod tests {
         age(&sub);
         let lower = Lower::open(dir.path()).unwrap();
         lower.hidden_dir(Path::new("sub")).unwrap();
-        let temp = lower.temp(Path::new("sub")).unwrap();
+        let mut temp = lower.temp(Path::new("sub")).unwrap();
         (&temp.file).write_all(b"after").unwrap();
         assert_eq!(fs::read(sub.join("file")).unwrap(), b"before");
-        lower.swap_in(temp, Path::new("sub/file")).unwrap();
+        lower.swap_in(&mut temp, Path::new("sub/file")).unwrap();
         assert_eq!(fs::read(sub.join("file")).unwrap(), b"after");
         assert_eq!(fs::metadata(&sub).unwrap().modified().unwrap(), old());
         assert_eq!(fs::read_dir(sub.join(HIDDEN)).unwrap().count(), 0);

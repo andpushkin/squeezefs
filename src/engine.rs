@@ -1,0 +1,1679 @@
+//! Files as programs see them: opens, unpacks, compresses and swaps them.
+//!
+//! All handles of a file share one open file below, the `Backing`. So a file can be swapped
+//! for its compressed or unpacked version while programs have it open.
+//!
+//! Locks are taken in this order: state of a file, tree, lists of a folder.
+
+use std::collections::BTreeSet;
+use std::ffi::{OsStr, OsString};
+use std::fs::File;
+use std::io;
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::FileExt;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Duration, Instant};
+
+use rustix::fs::{self as rfs, AtFlags, FileType, Mode, OFlags, RenameFlags, Timespec, Timestamps};
+use rustix::io::Errno;
+
+use crate::format::{self, HEADER_LEN, Packed, Reader};
+use crate::index::{Checked, Compressed, Index};
+use crate::lower::{HIDDEN, Lower, Meta, Stamp, Temp, can_be_replaced, copy_metadata, parent};
+use crate::policy;
+use crate::queue::Queue;
+use crate::tree::{Id, ROOT, Tree};
+
+pub struct Options {
+    /// Of zstd, 1 to 22
+    pub level: i32,
+    /// The share of its size that a file must become smaller
+    pub min_saving: f64,
+    /// How long a file must stay closed
+    pub delay: Duration,
+}
+
+/// Who a new file belongs to
+#[derive(Clone, Copy, Debug)]
+pub struct Owner {
+    pub uid: u32,
+    pub gid: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Outcome {
+    Compressed,
+    /// It would not become smaller, and is now on the list of checked files
+    NotWorthIt,
+    /// A program has it open
+    InUse,
+    /// Compressed already, too small, not a file, or something would get lost
+    Skipped,
+    /// It was changed meanwhile
+    Changed,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Layout {
+    Plain,
+    /// Compressed, with the original size
+    Packed(u64),
+}
+
+enum Data {
+    Plain(File),
+    Packed(Reader),
+}
+
+struct Backing {
+    data: Data,
+    read: bool,
+    write: bool,
+}
+
+impl Backing {
+    fn file(&self) -> &File {
+        match &self.data {
+            Data::Plain(file) => file,
+            Data::Packed(reader) => reader.file(),
+        }
+    }
+
+    fn packed(reader: Reader) -> Backing {
+        Backing { data: Data::Packed(reader), read: true, write: false }
+    }
+}
+
+#[derive(Default)]
+struct State {
+    opens: u32,
+    /// How many of them can write. As long as there are any, the file is plain.
+    writers: u32,
+    backing: Option<Arc<Backing>>,
+    /// What we found out, valid until the file changes
+    known: Option<(Stamp, Layout)>,
+    /// How often it was unpacked to be changed
+    rewrites: u32,
+}
+
+#[derive(Default)]
+pub struct Node {
+    state: Mutex<State>,
+    /// Of a folder, once needed
+    lists: Mutex<Option<Index>>,
+    /// Counts changes, to notice them while compressing
+    version: AtomicU64,
+}
+
+pub struct Engine {
+    lower: Lower,
+    options: Options,
+    tree: RwLock<Tree<Node>>,
+    /// Folders whose lists must be saved
+    unsaved: Mutex<BTreeSet<u64>>,
+    queue: Queue,
+}
+
+/// An entry of a folder. The inode is `None` if the kernel does not know it yet.
+pub type Entry = (Option<u64>, FileType, OsString);
+
+fn stale() -> io::Error {
+    Errno::STALE.into()
+}
+
+fn is(error: &io::Error, errnos: &[Errno]) -> bool {
+    Errno::from_io_error(error).is_some_and(|errno| errnos.contains(&errno))
+}
+
+impl Engine {
+    pub fn new(lower: Lower, options: Options) -> Engine {
+        let tree = Tree::new(Node::default(), lower.case_insensitive());
+        Engine {
+            lower,
+            options,
+            tree: RwLock::new(tree),
+            unsaved: Mutex::default(),
+            queue: Queue::default(),
+        }
+    }
+
+    pub fn lower(&self) -> &Lower {
+        &self.lower
+    }
+
+    pub fn queue(&self) -> &Queue {
+        &self.queue
+    }
+
+    fn node(&self, ino: u64) -> io::Result<Arc<Node>> {
+        self.tree.read().unwrap().get(ino).ok_or_else(stale)
+    }
+
+    // The lists of a folder
+
+    fn with_lists<T>(&self, tree: &Tree<Node>, folder: u64, f: impl FnOnce(&mut Index) -> T) -> Option<T> {
+        let (node, path) = (tree.get(folder)?, tree.path(folder)?);
+        let mut lists = node.lists.lock().unwrap();
+        let lists = lists.get_or_insert_with(|| {
+            if self.lower.stat(&path.join(HIDDEN)).is_err() {
+                return Index::default();
+            }
+            self.lower.clean_hidden(&path);
+            Index::load(&self.lower, &path)
+        });
+        Some(f(lists))
+    }
+
+    /// Changes the lists, `edit` returns whether it did.
+    fn edit_lists(&self, tree: &Tree<Node>, folder: u64, edit: impl FnOnce(&mut Index) -> bool) {
+        if self.with_lists(tree, folder, edit) == Some(true) && self.unsaved.lock().unwrap().insert(folder) {
+            tree.pin(folder);
+        }
+    }
+
+    fn list(&self, ino: u64, compressed: Option<Compressed>, checked: Option<Checked>) {
+        let tree = self.tree.read().unwrap();
+        if let Some((folder, name)) = tree.name(ino) {
+            self.edit_lists(&tree, folder, |lists| set_entry(lists, name, (compressed, checked)));
+        }
+    }
+
+    fn is_checked(&self, ino: u64, meta: &Meta) -> bool {
+        let tree = self.tree.read().unwrap();
+        let Some((folder, name)) = tree.name(ino) else { return false };
+        let entry = self.with_lists(&tree, folder, |lists| lists.checked.get(name).copied()).flatten();
+        entry == Some(Checked { size: meta.size, mtime: meta.mtime })
+    }
+
+    pub fn save_lists(&self) {
+        let folders = std::mem::take(&mut *self.unsaved.lock().unwrap());
+        for folder in folders {
+            // Nothing else may change the folder, because its times are restored
+            let mut tree = self.tree.write().unwrap();
+            if let (Some(node), Some(path)) = (tree.get(folder), tree.path(folder))
+                && let Some(lists) = &*node.lists.lock().unwrap()
+                && let Err(error) = lists.save(&self.lower, &path)
+            {
+                log::warn!("cannot save the lists of {}: {error}", path.display());
+            }
+            tree.unpin(folder);
+        }
+    }
+
+    // What a file is
+
+    /// The metadata of the file below
+    fn below(&self, ino: u64, state: &State) -> io::Result<Meta> {
+        if let Some(backing) = &state.backing {
+            return Meta::of(backing.file());
+        }
+        let tree = self.tree.read().unwrap();
+        self.lower.stat(&tree.path(ino).ok_or_else(stale)?)
+    }
+
+    fn layout(&self, ino: u64, state: &mut State, meta: &Meta) -> io::Result<Layout> {
+        if !meta.is_file() || state.writers > 0 {
+            return Ok(Layout::Plain);
+        }
+        if let Some((stamp, layout)) = state.known
+            && stamp == meta.stamp()
+        {
+            return Ok(layout);
+        }
+        let layout = match state.backing.as_deref() {
+            Some(Backing { data: Data::Plain(_), .. }) => Layout::Plain,
+            Some(Backing { data: Data::Packed(reader), .. }) => Layout::Packed(reader.size()),
+            None => self.detect(ino, meta)?,
+        };
+        state.known = Some((meta.stamp(), layout));
+        Ok(layout)
+    }
+
+    /// Asks the lists, and the file itself if they do not know this version of it.
+    fn detect(&self, ino: u64, meta: &Meta) -> io::Result<Layout> {
+        let tree = self.tree.read().unwrap();
+        let Some((folder, name)) = tree.name(ino) else { return Ok(Layout::Plain) };
+        let listed = self.with_lists(&tree, folder, |lists| {
+            if let Some(entry) = lists.compressed.get(name)
+                && (entry.stored, entry.mtime) == (meta.size, meta.mtime)
+            {
+                return Some(Layout::Packed(entry.size));
+            }
+            let checked = Checked { size: meta.size, mtime: meta.mtime };
+            (lists.checked.get(name) == Some(&checked)).then_some(Layout::Plain)
+        });
+        if let Some(Some(layout)) = listed {
+            return Ok(layout);
+        }
+        if meta.size < HEADER_LEN as u64 {
+            return Ok(Layout::Plain);
+        }
+        let path = tree.path(ino).ok_or_else(stale)?;
+        let file = match self.lower.open_file(&path, OFlags::RDONLY | OFlags::NONBLOCK) {
+            Ok(file) => file,
+            // We never leave a compressed file that we cannot read
+            Err(error) if is(&error, &[Errno::ACCESS, Errno::PERM]) => return Ok(Layout::Plain),
+            Err(error) => return Err(error),
+        };
+        Ok(format::logical_size(&file)?.map_or(Layout::Plain, Layout::Packed))
+    }
+
+    pub fn stat(&self, ino: u64) -> io::Result<Meta> {
+        let node = self.node(ino)?;
+        let mut state = node.state.lock().unwrap();
+        self.stat_locked(ino, &mut state)
+    }
+
+    fn stat_locked(&self, ino: u64, state: &mut State) -> io::Result<Meta> {
+        let mut meta = self.below(ino, state)?;
+        if let Layout::Packed(size) = self.layout(ino, state, &meta)? {
+            meta.size = size;
+        }
+        Ok(meta)
+    }
+
+    /// The size of the compressed file, `None` if it is not compressed
+    pub fn stored_size(&self, ino: u64) -> io::Result<Option<u64>> {
+        let node = self.node(ino)?;
+        let mut state = node.state.lock().unwrap();
+        let meta = self.below(ino, &state)?;
+        let layout = self.layout(ino, &mut state, &meta)?;
+        Ok(matches!(layout, Layout::Packed(_)).then_some(meta.size))
+    }
+
+    // Replacing files
+
+    /// A temporary file next to this file
+    fn temp(&self, ino: u64) -> io::Result<Temp<'_>> {
+        let tree = self.tree.write().unwrap();
+        let path = tree.path(ino);
+        let folder = path.as_deref().map_or(Path::new("."), parent);
+        self.lower.hidden_dir(folder)?;
+        self.lower.temp(folder)
+    }
+
+    /// Puts the temporary file in the place of the file, unless that changed.
+    fn swap(&self, ino: u64, temp: &mut Temp, expected: Stamp) -> io::Result<()> {
+        let tree = self.tree.write().unwrap();
+        let path = tree.path(ino).ok_or(Errno::NOENT)?;
+        let meta = self.lower.stat(&path)?;
+        if meta.nlink > 1 {
+            return Err(Errno::MLINK.into());
+        }
+        if meta.stamp() != expected {
+            return Err(stale());
+        }
+        self.lower.swap_in(temp, &path)
+    }
+
+    /// Gives the file the content of the temporary file, whatever it takes.
+    fn install(&self, ino: u64, mut temp: Temp, old: &File, meta: &Meta) -> io::Result<File> {
+        let swapped = copy_metadata(old, &temp.file)
+            .and_then(|()| temp.file.sync_all())
+            .and_then(|()| self.swap(ino, &mut temp, meta.stamp()));
+        match swapped {
+            Ok(()) => {
+                // A program may sync the file and rely on it being there after a crash
+                let tree = self.tree.read().unwrap();
+                let path = tree.path(ino).unwrap_or_default();
+                self.lower.sync_folder(parent(&path))?;
+                temp.file.try_clone()
+            }
+            // Deleted, only open handles are left
+            Err(error) if is(&error, &[Errno::NOENT]) => temp.file.try_clone(),
+            Err(error)
+                if error.kind() == io::ErrorKind::Unsupported
+                    || is(&error, &[Errno::ACCESS, Errno::PERM, Errno::ROFS, Errno::MLINK, Errno::OPNOTSUPP]) =>
+            {
+                log::debug!("rewriting a file in place: {error}");
+                let file = self.open_below(ino, None, OFlags::RDWR)?;
+                let mut buf = vec![0; format::CHUNK];
+                let mut done = 0;
+                loop {
+                    let n = format::read_up_to(&temp.file, &mut buf, done)?;
+                    if n == 0 {
+                        break;
+                    }
+                    file.write_all_at(&buf[..n], done)?;
+                    done += n as u64;
+                }
+                file.set_len(done)?;
+                let _ = rfs::futimens(&file, &times(Some(meta.atime), Some(meta.mtime)));
+                file.sync_all()?;
+                Ok(file)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Unpacks the file if it is compressed. With `empty` its content is not needed any more.
+    fn make_plain(&self, ino: u64, node: &Node, state: &mut State, empty: bool) -> io::Result<()> {
+        let meta = self.below(ino, state)?;
+        if self.layout(ino, state, &meta)? == Layout::Plain {
+            return Ok(());
+        }
+        self.open_backing(ino, state, false)?;
+        let backing = state.backing.clone().ok_or_else(stale)?;
+        let Data::Packed(reader) = &backing.data else { return Ok(()) };
+        node.version.fetch_add(1, Ordering::Relaxed);
+        let temp = self.temp(ino)?;
+        if !empty {
+            format::unpack(reader, &temp.file)?;
+        }
+        let file = self.install(ino, temp, reader.file(), &meta)?;
+        state.backing = Some(Arc::new(Backing { data: Data::Plain(file), read: true, write: true }));
+        state.known = None;
+        state.rewrites += 1;
+        self.list(ino, None, None);
+        Ok(())
+    }
+
+    /// A program wrote a file that looks like one of ours. Packs it, so that it reads back
+    /// as it was written.
+    fn wrap(&self, ino: u64, state: &mut State) -> io::Result<()> {
+        if self.tree.read().unwrap().path(ino).is_none() {
+            return Ok(());
+        }
+        let file = self.open_below(ino, None, OFlags::RDONLY)?;
+        if format::logical_size(&file)?.is_none() {
+            return Ok(());
+        }
+        let meta = Meta::of(&file)?;
+        let temp = self.temp(ino)?;
+        format::pack(&file, &temp.file, 1, u64::MAX, &mut || true)?;
+        let packed = self.install(ino, temp, &file, &meta)?;
+        state.backing = Reader::open(packed)?.map(|reader| Arc::new(Backing::packed(reader)));
+        state.known = None;
+        self.list_compressed(ino, state)
+    }
+
+    fn list_compressed(&self, ino: u64, state: &mut State) -> io::Result<()> {
+        let meta = self.below(ino, state)?;
+        if let Layout::Packed(size) = self.layout(ino, state, &meta)? {
+            self.list(ino, Some(Compressed { size, stored: meta.size, mtime: meta.mtime }), None);
+        }
+        Ok(())
+    }
+
+    // Open files
+
+    /// Opens the file below by name, or again through a handle if it was deleted.
+    fn open_below(&self, ino: u64, backing: Option<&Backing>, flags: OFlags) -> io::Result<File> {
+        let tree = self.tree.read().unwrap();
+        match (tree.path(ino), backing) {
+            (Some(path), _) => self.lower.open_file(&path, flags),
+            (None, Some(backing)) => {
+                let path = format!("/proc/self/fd/{}", backing.file().as_raw_fd());
+                Ok(rfs::open(path, flags | OFlags::CLOEXEC, Mode::empty())?.into())
+            }
+            (None, None) => Err(stale()),
+        }
+    }
+
+    /// Makes sure that the shared open file can be read, or written.
+    fn open_backing(&self, ino: u64, state: &mut State, write: bool) -> io::Result<()> {
+        let old = state.backing.clone();
+        let old = old.as_deref();
+        if old.is_some_and(|old| if write { old.write } else { old.read }) {
+            return Ok(());
+        }
+        let backing = if write || old.is_some_and(|old| old.write) {
+            match self.open_below(ino, old, OFlags::RDWR) {
+                Ok(file) => Backing { data: Data::Plain(file), read: true, write: true },
+                Err(error) if write && is(&error, &[Errno::ACCESS]) => {
+                    let file = self.open_below(ino, old, OFlags::WRONLY)?;
+                    Backing { data: Data::Plain(file), read: false, write: true }
+                }
+                Err(error) => return Err(error),
+            }
+        } else {
+            let meta = self.below(ino, state)?;
+            let packed = match self.layout(ino, state, &meta)? {
+                Layout::Packed(_) => Reader::open(self.open_below(ino, old, OFlags::RDONLY)?)?,
+                Layout::Plain => None,
+            };
+            match packed {
+                Some(reader) => {
+                    state.known = Some((meta.stamp(), Layout::Packed(reader.size())));
+                    Backing::packed(reader)
+                }
+                None => {
+                    state.known = Some((meta.stamp(), Layout::Plain));
+                    let file = self.open_below(ino, old, OFlags::RDONLY)?;
+                    Backing { data: Data::Plain(file), read: true, write: false }
+                }
+            }
+        };
+        state.backing = Some(Arc::new(backing));
+        Ok(())
+    }
+
+    pub fn open(&self, ino: u64, write: bool, truncate: bool) -> io::Result<()> {
+        let node = self.node(ino)?;
+        let mut state = node.state.lock().unwrap();
+        let result = self.open_locked(ino, &node, &mut state, write, truncate);
+        if result.is_err() && state.opens == 0 {
+            state.backing = None;
+        }
+        result
+    }
+
+    fn open_locked(
+        &self,
+        ino: u64,
+        node: &Node,
+        state: &mut State,
+        write: bool,
+        truncate: bool,
+    ) -> io::Result<()> {
+        if write || truncate {
+            self.make_plain(ino, node, state, truncate)?;
+            node.version.fetch_add(1, Ordering::Relaxed);
+        }
+        self.open_backing(ino, state, write || truncate)?;
+        if truncate {
+            let file = state.backing.as_ref().ok_or_else(stale)?.file();
+            file.set_len(0)?;
+            // It may have been empty already
+            rfs::futimens(file, &times(None, None))?;
+            state.known = None;
+        }
+        state.opens += 1;
+        state.writers += u32::from(write);
+        self.unqueue(ino);
+        Ok(())
+    }
+
+    pub fn close(&self, ino: u64, write: bool) {
+        let Ok(node) = self.node(ino) else { return };
+        let mut state = node.state.lock().unwrap();
+        state.opens = state.opens.saturating_sub(1);
+        if write {
+            state.writers = state.writers.saturating_sub(1);
+            self.written(ino, &node, &mut state);
+        }
+        if state.opens == 0 {
+            state.backing = None;
+            self.enqueue(ino, &mut state);
+        }
+    }
+
+    /// After a change
+    fn written(&self, ino: u64, node: &Node, state: &mut State) {
+        node.version.fetch_add(1, Ordering::Relaxed);
+        state.known = None;
+        if state.writers == 0
+            && let Err(error) = self.wrap(ino, state)
+        {
+            log::warn!("cannot check a written file: {error}");
+        }
+    }
+
+    fn backing(&self, ino: u64) -> io::Result<Arc<Backing>> {
+        self.node(ino)?.state.lock().unwrap().backing.clone().ok_or_else(|| Errno::BADF.into())
+    }
+
+    pub fn read(&self, ino: u64, buf: &mut [u8], offset: u64) -> io::Result<usize> {
+        match &self.backing(ino)?.data {
+            Data::Plain(file) => format::read_up_to(file, buf, offset),
+            Data::Packed(reader) => reader.read_at(buf, offset),
+        }
+    }
+
+    pub fn write(&self, ino: u64, data: &[u8], offset: u64) -> io::Result<()> {
+        self.backing(ino)?.file().write_all_at(data, offset)
+    }
+
+    pub fn sync(&self, ino: u64, only_data: bool) -> io::Result<()> {
+        let backing = self.backing(ino)?;
+        if only_data { backing.file().sync_data() } else { backing.file().sync_all() }
+    }
+
+    /// Reports errors that the filesystem below only reports on close.
+    pub fn flush(&self, ino: u64) -> io::Result<()> {
+        let copy = rustix::io::dup(self.backing(ino)?.file())?;
+        // SAFETY: the descriptor is ours and not used again
+        match unsafe { libc::close(std::os::fd::IntoRawFd::into_raw_fd(copy)) } {
+            0 => Ok(()),
+            _ => Err(io::Error::last_os_error()),
+        }
+    }
+
+    pub fn allocate(&self, ino: u64, offset: u64, len: u64, mode: rfs::FallocateFlags) -> io::Result<()> {
+        Ok(rfs::fallocate(self.backing(ino)?.file(), mode, offset, len)?)
+    }
+
+    /// The next data or the next hole
+    pub fn seek(&self, ino: u64, offset: u64, data: bool) -> io::Result<u64> {
+        match &self.backing(ino)?.data {
+            Data::Plain(file) => {
+                let to = if data { rfs::SeekFrom::Data(offset) } else { rfs::SeekFrom::Hole(offset) };
+                Ok(rfs::seek(file, to)?)
+            }
+            Data::Packed(reader) if offset >= reader.size() => Err(Errno::NXIO.into()),
+            Data::Packed(reader) => Ok(if data { offset } else { reader.size() }),
+        }
+    }
+
+    pub fn truncate(&self, ino: u64, size: u64) -> io::Result<()> {
+        let node = self.node(ino)?;
+        let mut state = node.state.lock().unwrap();
+        let result = self
+            .make_plain(ino, &node, &mut state, size == 0)
+            .and_then(|()| self.open_backing(ino, &mut state, true))
+            .and_then(|()| self.backing_of(&state)?.file().set_len(size));
+        self.written(ino, &node, &mut state);
+        if state.opens == 0 {
+            state.backing = None;
+            self.enqueue(ino, &mut state);
+        }
+        result
+    }
+
+    fn backing_of(&self, state: &State) -> io::Result<Arc<Backing>> {
+        state.backing.clone().ok_or_else(stale)
+    }
+
+    // Compressing
+
+    /// How long to wait after the file was closed: longer if it is changed again and again
+    pub fn delay(&self, ino: u64) -> Duration {
+        let rewrites = self.node(ino).map_or(0, |node| node.state.lock().unwrap().rewrites);
+        self.delay_after(rewrites)
+    }
+
+    fn delay_after(&self, rewrites: u32) -> Duration {
+        self.options.delay * 4u32.pow(rewrites.min(5))
+    }
+
+    pub fn waiting(&self) -> usize {
+        self.queue.len()
+    }
+
+    fn enqueue(&self, ino: u64, state: &mut State) {
+        let Ok(meta) = self.below(ino, state) else { return };
+        if !meta.is_file()
+            || meta.size <= policy::SMALL
+            || meta.nlink != 1
+            || self.layout(ino, state, &meta).ok() != Some(Layout::Plain)
+            || self.is_checked(ino, &meta)
+        {
+            return;
+        }
+        // It must keep its path while it waits, even if the kernel forgets it
+        self.tree.read().unwrap().pin(ino);
+        if !self.queue.push(ino, Instant::now() + self.delay_after(state.rewrites)) {
+            self.unpin(ino);
+        }
+    }
+
+    fn unqueue(&self, ino: u64) {
+        if self.queue.remove(ino) {
+            self.unpin(ino);
+        }
+    }
+
+    /// Must be called for each file that is taken from the queue.
+    pub fn unpin(&self, ino: u64) {
+        self.tree.write().unwrap().unpin(ino);
+    }
+
+    /// Compresses a file that is not open, if that is worth it.
+    ///
+    /// `go_on` is called between pieces and may wait. The file can be used meanwhile.
+    pub fn compress(&self, ino: u64, go_on: &mut dyn FnMut() -> bool) -> io::Result<Outcome> {
+        let node = self.node(ino)?;
+        let (src, meta, version) = {
+            let mut state = node.state.lock().unwrap();
+            if state.opens > 0 {
+                return Ok(Outcome::InUse);
+            }
+            self.unqueue(ino);
+            let meta = self.below(ino, &state)?;
+            if !meta.is_file()
+                || meta.size <= policy::SMALL
+                || meta.nlink != 1
+                || self.layout(ino, &mut state, &meta)? != Layout::Plain
+            {
+                return Ok(Outcome::Skipped);
+            }
+            if self.is_checked(ino, &meta) {
+                return Ok(Outcome::NotWorthIt);
+            }
+            let src = self.open_below(ino, None, OFlags::RDONLY)?;
+            (src, meta, node.version.load(Ordering::Relaxed))
+        };
+        if Meta::of(&src)?.stamp() != meta.stamp() {
+            return Ok(Outcome::Changed);
+        }
+        if !can_be_replaced(&src) {
+            return Ok(Outcome::Skipped);
+        }
+        let not_worth_it = || {
+            self.list(ino, None, Some(Checked { size: meta.size, mtime: meta.mtime }));
+            Ok(Outcome::NotWorthIt)
+        };
+        let limit = policy::limit(meta.size, meta.blocks * 512, self.options.min_saving);
+        if limit == 0 || !policy::looks_compressible(&src, meta.size, self.options.min_saving)? {
+            return not_worth_it();
+        }
+
+        let mut temp = self.temp(ino)?;
+        // Fails early if something cannot be kept. The times change again, so once more later.
+        copy_metadata(&src, &temp.file)?;
+        let mut go_on = || node.version.load(Ordering::Relaxed) == version && go_on();
+        match format::pack(&src, &temp.file, self.options.level, limit, &mut go_on)? {
+            Packed::Done(_) => {}
+            Packed::TooBig => return not_worth_it(),
+            Packed::Stopped => return Ok(Outcome::Changed),
+        }
+        temp.file.sync_all()?;
+        let reader = Reader::open(temp.file.try_clone()?)?.ok_or(io::ErrorKind::InvalidData)?;
+        if !format::same_content(&src, &reader, &mut go_on)? {
+            if go_on() {
+                log::error!("a compressed copy was not the same as the file and is thrown away");
+            }
+            return Ok(Outcome::Changed);
+        }
+
+        let mut state = node.state.lock().unwrap();
+        if node.version.load(Ordering::Relaxed) != version {
+            return Ok(Outcome::Changed);
+        }
+        copy_metadata(&src, &temp.file)?;
+        match self.swap(ino, &mut temp, meta.stamp()) {
+            Ok(()) => {}
+            Err(error) if is(&error, &[Errno::STALE, Errno::NOENT, Errno::MLINK]) => {
+                return Ok(Outcome::Changed);
+            }
+            Err(error) => return Err(error),
+        }
+        state.known = None;
+        if state.backing.is_some() {
+            // Opened for reading meanwhile
+            state.backing = Some(Arc::new(Backing::packed(reader)));
+        }
+        self.list_compressed(ino, &mut state)?;
+        Ok(Outcome::Compressed)
+    }
+
+    // Names
+
+    fn child_path(&self, tree: &Tree<Node>, parent: u64, name: &OsStr) -> io::Result<PathBuf> {
+        if self.lower.is_hidden(name) {
+            return Err(Errno::PERM.into());
+        }
+        Ok(tree.path(parent).ok_or(Errno::NOENT)?.join(name))
+    }
+
+    /// Finds a name. The kernel must forget the inode as often as this succeeded.
+    pub fn lookup(&self, parent: u64, name: &OsStr) -> io::Result<(u64, Meta)> {
+        if self.lower.is_hidden(name) {
+            return Err(Errno::NOENT.into());
+        }
+        let meta = {
+            let tree = self.tree.read().unwrap();
+            self.lower.stat(&self.child_path(&tree, parent, name)?)?
+        };
+        self.add(parent, name, meta)
+    }
+
+    fn add(&self, parent: u64, name: &OsStr, meta: Meta) -> io::Result<(u64, Meta)> {
+        let id = Id { dev: meta.dev, ino: meta.ino, linked: meta.nlink > 1 && !meta.is_dir(), dir: meta.is_dir() };
+        let (ino, node) = {
+            let mut tree = self.tree.write().unwrap();
+            let folder = tree.path(parent).ok_or(Errno::NOENT)?;
+            let same_file = |known: &OsStr| {
+                self.lower.stat(&folder.join(known)).is_ok_and(|other| (other.dev, other.ino) == (meta.dev, meta.ino))
+            };
+            tree.lookup(parent, name, id, &same_file, Node::default)
+        };
+        let result = self.stat_locked(ino, &mut node.state.lock().unwrap());
+        if result.is_err() {
+            self.forget(ino, 1);
+        }
+        Ok((ino, result?))
+    }
+
+    pub fn forget(&self, ino: u64, lookups: u64) {
+        self.tree.write().unwrap().forget(ino, lookups);
+    }
+
+    pub fn parent(&self, ino: u64) -> u64 {
+        self.tree.read().unwrap().name(ino).map_or(ROOT, |(parent, _)| parent)
+    }
+
+    pub fn entries(&self, ino: u64) -> io::Result<Vec<Entry>> {
+        let tree = self.tree.read().unwrap();
+        let folder = tree.path(ino).ok_or(Errno::NOENT)?;
+        let names = self.lower.list(&folder)?;
+        let visible = names.into_iter().filter(|(name, _)| !self.lower.is_hidden(name));
+        Ok(visible
+            .filter_map(|(name, kind)| {
+                let kind = match kind {
+                    // Not every filesystem tells the type here
+                    FileType::Unknown => self.lower.stat(&folder.join(&name)).ok()?.kind(),
+                    kind => kind,
+                };
+                Some((tree.child(ino, &name), kind, name))
+            })
+            .collect())
+    }
+
+    pub fn read_link(&self, ino: u64) -> io::Result<Vec<u8>> {
+        let tree = self.tree.read().unwrap();
+        let path = tree.path(ino).ok_or_else(stale)?;
+        Ok(rfs::readlinkat(self.lower.root(), path, Vec::new())?.into_bytes())
+    }
+
+    /// Creates something with `make`, and gives it to its owner.
+    fn make(
+        &self,
+        parent: u64,
+        name: &OsStr,
+        owner: Owner,
+        make: impl FnOnce(&Path) -> io::Result<Option<File>>,
+    ) -> io::Result<(Meta, Option<File>)> {
+        let tree = self.tree.read().unwrap();
+        let path = self.child_path(&tree, parent, name)?;
+        let file = make(&path)?;
+        if rustix::process::geteuid().is_root() {
+            self.give(&path, owner)?;
+        }
+        self.edit_lists(&tree, parent, |lists| set_entry(lists, name, (None, None)));
+        Ok((self.lower.stat(&path)?, file))
+    }
+
+    fn give(&self, path: &Path, owner: Owner) -> io::Result<()> {
+        let made = self.lower.stat(path)?;
+        let folder = self.lower.stat(parent(path))?;
+        // A folder with this bit passes its group on, the filesystem below did that already
+        let gid = if folder.mode & Mode::SGID.bits() != 0 { made.gid } else { owner.gid };
+        if (made.uid, made.gid) != (owner.uid, gid) {
+            let (uid, gid) = (rfs::Uid::from_raw(owner.uid), rfs::Gid::from_raw(gid));
+            rfs::chownat(self.lower.root(), path, Some(uid), Some(gid), AtFlags::SYMLINK_NOFOLLOW)?;
+            if made.kind() != FileType::Symlink && made.mode & 0o6000 != 0 {
+                rfs::chmodat(self.lower.root(), path, Mode::from_raw_mode(made.mode & 0o7777), AtFlags::empty())?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Creates a file and opens it for writing.
+    pub fn create(
+        &self,
+        parent: u64,
+        name: &OsStr,
+        mode: u32,
+        exclusive: bool,
+        owner: Owner,
+    ) -> io::Result<(u64, Meta)> {
+        let made = self.make(parent, name, owner, |path| {
+            let flags = OFlags::RDWR | OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC;
+            Ok(Some(rfs::openat(self.lower.root(), path, flags, Mode::from_raw_mode(mode))?.into()))
+        });
+        let (meta, file) = match made {
+            Err(error) if !exclusive && is(&error, &[Errno::EXIST]) => {
+                let (ino, meta) = self.lookup(parent, name)?;
+                return match self.open(ino, true, false) {
+                    Ok(()) => Ok((ino, meta)),
+                    Err(error) => {
+                        self.forget(ino, 1);
+                        Err(error)
+                    }
+                };
+            }
+            made => made?,
+        };
+        let (ino, meta) = self.add(parent, name, meta)?;
+        let node = self.node(ino)?;
+        let mut state = node.state.lock().unwrap();
+        state.opens += 1;
+        state.writers += 1;
+        state.known = None;
+        state.backing =
+            file.map(|file| Arc::new(Backing { data: Data::Plain(file), read: true, write: true }));
+        Ok((ino, meta))
+    }
+
+    pub fn make_node(
+        &self,
+        parent: u64,
+        name: &OsStr,
+        kind: FileType,
+        mode: u32,
+        dev: u64,
+        owner: Owner,
+    ) -> io::Result<(u64, Meta)> {
+        let (meta, _) = self.make(parent, name, owner, |path| {
+            rfs::mknodat(self.lower.root(), path, kind, Mode::from_raw_mode(mode), dev)?;
+            Ok(None)
+        })?;
+        self.add(parent, name, meta)
+    }
+
+    pub fn make_dir(&self, parent: u64, name: &OsStr, mode: u32, owner: Owner) -> io::Result<(u64, Meta)> {
+        let (meta, _) = self.make(parent, name, owner, |path| {
+            rfs::mkdirat(self.lower.root(), path, Mode::from_raw_mode(mode))?;
+            Ok(None)
+        })?;
+        self.add(parent, name, meta)
+    }
+
+    pub fn make_symlink(&self, parent: u64, name: &OsStr, target: &Path, owner: Owner) -> io::Result<(u64, Meta)> {
+        let (meta, _) = self.make(parent, name, owner, |path| {
+            rfs::symlinkat(target, self.lower.root(), path)?;
+            Ok(None)
+        })?;
+        self.add(parent, name, meta)
+    }
+
+    /// Files with several names stay plain: a swap would separate the names.
+    pub fn link(&self, ino: u64, parent: u64, name: &OsStr) -> io::Result<(u64, Meta)> {
+        let node = self.node(ino)?;
+        let mut state = node.state.lock().unwrap();
+        self.make_plain(ino, &node, &mut state, false)?;
+        if state.opens == 0 {
+            state.backing = None;
+        }
+        {
+            let mut tree = self.tree.write().unwrap();
+            let path = tree.path(ino).ok_or(Errno::NOENT)?;
+            let new_path = self.child_path(&tree, parent, name)?;
+            rfs::linkat(self.lower.root(), &path, self.lower.root(), &new_path, AtFlags::empty())?;
+            let meta = self.lower.stat(&new_path)?;
+            self.edit_lists(&tree, parent, |lists| set_entry(lists, name, (None, None)));
+            tree.link(ino, parent, name, Id { dev: meta.dev, ino: meta.ino, linked: true, dir: false });
+        }
+        self.stat_locked(ino, &mut state).map(|meta| (ino, meta))
+    }
+
+    pub fn unlink(&self, parent: u64, name: &OsStr) -> io::Result<()> {
+        let mut tree = self.tree.write().unwrap();
+        rfs::unlinkat(self.lower.root(), self.child_path(&tree, parent, name)?, AtFlags::empty())?;
+        let known = tree.known_name(parent, name);
+        self.edit_lists(&tree, parent, |lists| set_entry(lists, &known, (None, None)));
+        tree.unlink(parent, name);
+        Ok(())
+    }
+
+    /// Our lists do not count as content of a folder. Call with the tree locked for writing.
+    fn clear_folder(&self, tree: &Tree<Node>, parent: u64, name: &OsStr, path: &Path) -> io::Result<()> {
+        self.lower.remove_hidden_if_alone(path)?;
+        if let Some(node) = tree.child(parent, name).and_then(|ino| tree.get(ino)) {
+            *node.lists.lock().unwrap() = None;
+        }
+        Ok(())
+    }
+
+    pub fn remove_dir(&self, parent: u64, name: &OsStr) -> io::Result<()> {
+        let mut tree = self.tree.write().unwrap();
+        let path = self.child_path(&tree, parent, name)?;
+        self.clear_folder(&tree, parent, name, &path)?;
+        rfs::unlinkat(self.lower.root(), &path, AtFlags::REMOVEDIR)?;
+        tree.unlink(parent, name);
+        Ok(())
+    }
+
+    pub fn rename(
+        &self,
+        parent: u64,
+        name: &OsStr,
+        new_parent: u64,
+        new_name: &OsStr,
+        flags: RenameFlags,
+    ) -> io::Result<()> {
+        if !(flags - RenameFlags::NOREPLACE - RenameFlags::EXCHANGE).is_empty() {
+            return Err(Errno::INVAL.into());
+        }
+        let mut tree = self.tree.write().unwrap();
+        let from = self.child_path(&tree, parent, name)?;
+        let to = self.child_path(&tree, new_parent, new_name)?;
+        let source = self.lower.stat(&from)?;
+        if let Ok(target) = self.lower.stat(&to)
+            && flags.is_empty()
+        {
+            if source.nlink > 1 && !source.is_dir() && (source.dev, source.ino) == (target.dev, target.ino) {
+                // Two names of one file: POSIX says that nothing happens
+                return Ok(());
+            }
+            if source.is_dir() && target.is_dir() {
+                self.clear_folder(&tree, new_parent, new_name, &to)?;
+            }
+        }
+        if flags.is_empty() {
+            rfs::renameat(self.lower.root(), &from, self.lower.root(), &to)?;
+        } else {
+            rfs::renameat_with(self.lower.root(), &from, self.lower.root(), &to, flags)?;
+        }
+
+        let old = tree.known_name(parent, name);
+        let new = tree.known_name(new_parent, new_name);
+        let moved = self.take_entry(&tree, parent, &old);
+        let other = self.take_entry(&tree, new_parent, &new);
+        self.edit_lists(&tree, new_parent, |lists| set_entry(lists, new_name, moved));
+        if flags.contains(RenameFlags::EXCHANGE) {
+            self.edit_lists(&tree, parent, |lists| set_entry(lists, name, other));
+            tree.exchange(parent, name, new_parent, new_name);
+        } else {
+            tree.rename(parent, name, new_parent, new_name);
+        }
+        Ok(())
+    }
+
+    fn take_entry(&self, tree: &Tree<Node>, folder: u64, name: &OsStr) -> ListEntry {
+        let mut entry = (None, None);
+        self.edit_lists(tree, folder, |lists| {
+            entry = (lists.compressed.remove(name), lists.checked.remove(name));
+            entry != (None, None)
+        });
+        entry
+    }
+
+    // Metadata
+
+    /// Calls `by_path`, or `by_file` for deleted files.
+    fn change(
+        &self,
+        ino: u64,
+        state: &State,
+        by_path: impl FnOnce(&Path) -> rustix::io::Result<()>,
+        by_file: impl FnOnce(&File) -> rustix::io::Result<()>,
+    ) -> io::Result<()> {
+        let tree = self.tree.read().unwrap();
+        match (tree.path(ino), &state.backing) {
+            (Some(path), _) => Ok(by_path(&path)?),
+            (None, Some(backing)) => Ok(by_file(backing.file())?),
+            (None, None) => Err(stale()),
+        }
+    }
+
+    pub fn set_mode(&self, ino: u64, mode: u32) -> io::Result<()> {
+        let node = self.node(ino)?;
+        let mut state = node.state.lock().unwrap();
+        if mode & 0o400 == 0 && !rustix::process::geteuid().is_root() {
+            // We could not read the header any more
+            self.make_plain(ino, &node, &mut state, false)?;
+            if state.opens == 0 {
+                state.backing = None;
+            }
+        }
+        let mode = Mode::from_raw_mode(mode);
+        self.change(
+            ino,
+            &state,
+            |path| rfs::chmodat(self.lower.root(), path, mode, AtFlags::empty()),
+            |file| rfs::fchmod(file, mode),
+        )
+    }
+
+    pub fn set_owner(&self, ino: u64, uid: Option<u32>, gid: Option<u32>) -> io::Result<()> {
+        let node = self.node(ino)?;
+        let state = node.state.lock().unwrap();
+        let (uid, gid) = (uid.map(rfs::Uid::from_raw), gid.map(rfs::Gid::from_raw));
+        self.change(
+            ino,
+            &state,
+            |path| rfs::chownat(self.lower.root(), path, uid, gid, AtFlags::SYMLINK_NOFOLLOW),
+            |file| rfs::fchown(file, uid, gid),
+        )
+    }
+
+    pub fn set_times(&self, ino: u64, times: &Timestamps) -> io::Result<()> {
+        let node = self.node(ino)?;
+        let mut state = node.state.lock().unwrap();
+        let before = self.below(ino, &state)?;
+        let checked = before.is_file() && self.is_checked(ino, &before);
+        let layout = self.layout(ino, &mut state, &before)?;
+        self.change(
+            ino,
+            &state,
+            |path| rfs::utimensat(self.lower.root(), path, times, AtFlags::SYMLINK_NOFOLLOW),
+            |file| rfs::futimens(file, times),
+        )?;
+        // The content is the same, so the lists stay right
+        if checked || layout != Layout::Plain {
+            let after = self.below(ino, &state)?;
+            state.known = Some((after.stamp(), layout));
+            match layout {
+                Layout::Packed(_) => self.list_compressed(ino, &mut state)?,
+                Layout::Plain => self.list(ino, None, Some(Checked { size: after.size, mtime: after.mtime })),
+            }
+        }
+        Ok(())
+    }
+
+    fn at_path<T>(&self, ino: u64, f: impl FnOnce(&Path) -> io::Result<T>) -> io::Result<T> {
+        let node = self.node(ino)?;
+        // Not while the file is being swapped
+        let _state = node.state.lock().unwrap();
+        let tree = self.tree.read().unwrap();
+        f(&tree.path(ino).ok_or_else(stale)?)
+    }
+
+    pub fn get_xattr(&self, ino: u64, name: &OsStr) -> io::Result<Vec<u8>> {
+        self.at_path(ino, |path| self.lower.get_xattr(path, name))
+    }
+
+    pub fn list_xattrs(&self, ino: u64) -> io::Result<Vec<u8>> {
+        self.at_path(ino, |path| self.lower.list_xattrs(path))
+    }
+
+    pub fn set_xattr(&self, ino: u64, name: &OsStr, value: &[u8], flags: u32) -> io::Result<()> {
+        self.at_path(ino, |path| self.lower.set_xattr(path, name, value, flags))
+    }
+
+    pub fn remove_xattr(&self, ino: u64, name: &OsStr) -> io::Result<()> {
+        self.at_path(ino, |path| self.lower.remove_xattr(path, name))
+    }
+
+    pub fn sync_folder(&self, ino: u64) -> io::Result<()> {
+        let tree = self.tree.read().unwrap();
+        self.lower.sync_folder(&tree.path(ino).ok_or(Errno::NOENT)?)
+    }
+}
+
+type ListEntry = (Option<Compressed>, Option<Checked>);
+
+/// Puts a file on one of the lists or takes it off. Returns whether something changed.
+fn set_entry(lists: &mut Index, name: &OsStr, (compressed, checked): ListEntry) -> bool {
+    let old = (
+        match compressed {
+            Some(entry) => lists.compressed.insert(name.to_owned(), entry),
+            None => lists.compressed.remove(name),
+        },
+        match checked {
+            Some(entry) => lists.checked.insert(name.to_owned(), entry),
+            None => lists.checked.remove(name),
+        },
+    );
+    old != (compressed, checked)
+}
+
+/// `None` means now.
+pub fn times(access: Option<(i64, u32)>, modification: Option<(i64, u32)>) -> Timestamps {
+    let time = |time: Option<(i64, u32)>| match time {
+        Some((seconds, nanos)) => Timespec { tv_sec: seconds, tv_nsec: nanos as _ },
+        None => Timespec { tv_sec: 0, tv_nsec: rfs::UTIME_NOW },
+    };
+    Timestamps { last_access: time(access), last_modification: time(modification) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_dir;
+    use std::fs;
+    use std::io::Read;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    use tempfile::TempDir;
+
+    struct Mount {
+        dir: TempDir,
+        engine: Engine,
+    }
+
+    fn options() -> Options {
+        Options { level: 3, min_saving: 0.1, delay: Duration::from_secs(5) }
+    }
+
+    fn mount(dir: TempDir) -> Mount {
+        let engine = Engine::new(Lower::open(dir.path()).unwrap(), options());
+        Mount { dir, engine }
+    }
+
+    fn new() -> Mount {
+        mount(test_dir())
+    }
+
+    fn text(len: usize) -> Vec<u8> {
+        let mut out: Vec<u8> = (0..).map(|i: u32| format!("line {i}\n")).take(len / 7 + 1).collect::<String>().into();
+        out.truncate(len);
+        out
+    }
+
+    fn random(len: usize) -> Vec<u8> {
+        let mut out = vec![0; len];
+        File::open("/dev/urandom").unwrap().read_exact(&mut out).unwrap();
+        out
+    }
+
+    fn me() -> Owner {
+        Owner { uid: rustix::process::getuid().as_raw(), gid: rustix::process::getgid().as_raw() }
+    }
+
+    impl Mount {
+        /// Stops and starts again, as after a clean unmount
+        fn again(self) -> Mount {
+            self.engine.save_lists();
+            let Mount { dir, engine } = self;
+            drop(engine);
+            mount(dir)
+        }
+
+        /// Starts again without having saved anything
+        fn after_crash(self) -> Mount {
+            let Mount { dir, engine } = self;
+            drop(engine);
+            mount(dir)
+        }
+
+        fn put(&self, name: &str, content: &[u8]) -> u64 {
+            let (ino, _) = self.engine.create(ROOT, name.as_ref(), 0o644, true, me()).unwrap();
+            self.engine.write(ino, content, 0).unwrap();
+            self.engine.close(ino, true);
+            ino
+        }
+
+        fn find(&self, name: &str) -> u64 {
+            self.engine.lookup(ROOT, name.as_ref()).unwrap().0
+        }
+
+        fn read_open(&self, ino: u64) -> Vec<u8> {
+            let size = self.engine.stat(ino).unwrap().size;
+            let mut out = vec![0; size as usize + 10];
+            let n = self.engine.read(ino, &mut out, 0).unwrap();
+            assert_eq!(n as u64, size);
+            out.truncate(n);
+            out
+        }
+
+        fn get(&self, ino: u64) -> Vec<u8> {
+            self.engine.open(ino, false, false).unwrap();
+            let out = self.read_open(ino);
+            self.engine.close(ino, false);
+            out
+        }
+
+        fn raw(&self, name: &str) -> Vec<u8> {
+            fs::read(self.dir.path().join(name)).unwrap()
+        }
+
+        fn compress(&self, ino: u64) -> Outcome {
+            self.engine.compress(ino, &mut || true).unwrap()
+        }
+
+        fn is_compressed(&self, name: &str) -> bool {
+            format::logical_size(&File::open(self.dir.path().join(name)).unwrap()).unwrap().is_some()
+        }
+
+        /// A compressed file with this content
+        fn put_compressed(&self, name: &str, content: &[u8]) -> u64 {
+            let ino = self.put(name, content);
+            assert_eq!(self.compress(ino), Outcome::Compressed);
+            ino
+        }
+
+        fn list(&self, list: &str) -> Vec<String> {
+            self.engine.save_lists();
+            let path = self.dir.path().join(".squzefs").join(list);
+            let text = fs::read_to_string(path).unwrap_or_default();
+            let lines = text.lines().filter(|line| !line.starts_with('#'));
+            lines.map(|line| line.rsplit('\t').next().unwrap().to_string()).collect()
+        }
+
+        fn supports_permissions(&self) -> bool {
+            let path = self.dir.path().join("permission-probe");
+            fs::write(&path, "").unwrap();
+            let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
+            let private = fs::metadata(&path).unwrap().mode() & 0o777 == 0o600;
+            fs::remove_file(path).unwrap();
+            private || skip("no permissions here")
+        }
+
+        fn supports_links(&self) -> bool {
+            let path = self.dir.path().join("link-probe");
+            fs::write(&path, "").unwrap();
+            let ok = fs::hard_link(&path, self.dir.path().join("link-probe-2")).is_ok();
+            let _ = fs::remove_file(self.dir.path().join("link-probe-2"));
+            fs::remove_file(path).unwrap();
+            ok || skip("no hard links here")
+        }
+    }
+
+    fn skip(why: &str) -> bool {
+        eprintln!("skipped: {why}");
+        false
+    }
+
+    #[test]
+    fn compress_then_read() {
+        let m = new();
+        let content = text(500_000);
+        let ino = m.put("file", &content);
+        assert!(m.raw("file") == content, "written as it is");
+        assert_eq!(m.compress(ino), Outcome::Compressed);
+        assert!(m.is_compressed("file"));
+        assert!(m.raw("file").len() < 250_000);
+        assert!(m.get(ino) == content);
+        assert_eq!(m.compress(ino), Outcome::Skipped, "already done");
+    }
+
+    #[test]
+    fn stat_shows_the_original() {
+        let m = new();
+        let ino = m.put("file", &text(500_000));
+        let before = m.engine.stat(ino).unwrap();
+        m.compress(ino);
+        let after = m.engine.stat(ino).unwrap();
+        assert_eq!((after.size, after.mtime, after.mode), (500_000, before.mtime, before.mode));
+        assert!(after.blocks < before.blocks || before.blocks == 0);
+        let m = m.again();
+        assert_eq!(m.engine.lookup(ROOT, "file".as_ref()).unwrap().1.size, 500_000);
+    }
+
+    #[test]
+    fn write_unpacks() {
+        let m = new();
+        let mut content = text(500_000);
+        let ino = m.put_compressed("file", &content);
+        m.engine.open(ino, true, false).unwrap();
+        m.engine.write(ino, b"HELLO", 200_000).unwrap();
+        content[200_000..200_005].copy_from_slice(b"HELLO");
+        assert!(m.read_open(ino) == content);
+        m.engine.close(ino, true);
+        assert!(!m.is_compressed("file"));
+        assert!(m.raw("file") == content);
+        assert!(m.get(ino) == content);
+        assert_eq!(m.compress(ino), Outcome::Compressed);
+        assert!(m.get(ino) == content);
+    }
+
+    #[test]
+    fn truncating_open_replaces() {
+        let m = new();
+        let ino = m.put_compressed("file", &text(500_000));
+        m.engine.open(ino, true, true).unwrap();
+        assert_eq!(m.engine.stat(ino).unwrap().size, 0);
+        m.engine.write(ino, b"new", 0).unwrap();
+        m.engine.close(ino, true);
+        assert_eq!(m.raw("file"), b"new");
+        assert_eq!(m.get(ino), b"new");
+    }
+
+    #[test]
+    fn truncating_a_closed_file() {
+        let m = new();
+        let content = text(500_000);
+        let ino = m.put_compressed("file", &content);
+        m.engine.truncate(ino, 300_000).unwrap();
+        assert!(m.get(ino) == content[..300_000]);
+        m.compress(ino);
+        m.engine.truncate(ino, 300_005).unwrap();
+        assert!(m.get(ino) == [&content[..300_000], &[0; 5]].concat());
+        m.compress(ino);
+        m.engine.truncate(ino, 0).unwrap();
+        assert_eq!(m.raw("file"), b"");
+    }
+
+    #[test]
+    fn open_reader_sees_later_write() {
+        let m = new();
+        let mut content = text(500_000);
+        let ino = m.put_compressed("file", &content);
+        m.engine.open(ino, false, false).unwrap();
+        assert!(m.read_open(ino) == content);
+        m.engine.open(ino, true, false).unwrap();
+        m.engine.write(ino, b"HELLO", 0).unwrap();
+        m.engine.close(ino, true);
+        content[..5].copy_from_slice(b"HELLO");
+        assert!(m.read_open(ino) == content);
+        assert_eq!(m.compress(ino), Outcome::InUse);
+        m.engine.close(ino, false);
+        assert_eq!(m.compress(ino), Outcome::Compressed);
+    }
+
+    #[test]
+    fn write_during_compression_wins() {
+        let m = new();
+        let ino = m.put("file", &text(500_000));
+        let mut calls = 0;
+        let outcome = m.engine.compress(ino, &mut || {
+            calls += 1;
+            if calls == 2 {
+                m.engine.open(ino, true, false).unwrap();
+                m.engine.write(ino, b"HELLO", 0).unwrap();
+                m.engine.close(ino, true);
+            }
+            true
+        });
+        assert_eq!(outcome.unwrap(), Outcome::Changed);
+        assert!(calls < 5, "goes on for nothing");
+        assert_eq!(m.get(ino)[..8], *b"HELLO0\nl");
+        assert_eq!(m.compress(ino), Outcome::Compressed);
+        assert_eq!(m.get(ino)[..8], *b"HELLO0\nl");
+    }
+
+    #[test]
+    fn reader_during_compression_does_not_mind() {
+        let m = new();
+        let mut content = text(500_000);
+        let ino = m.put("file", &content);
+        let mut calls = 0;
+        let outcome = m.engine.compress(ino, &mut || {
+            calls += 1;
+            if calls == 2 {
+                m.engine.open(ino, false, false).unwrap();
+            }
+            true
+        });
+        assert_eq!(outcome.unwrap(), Outcome::Compressed);
+        assert!(m.read_open(ino) == content);
+        m.engine.open(ino, true, false).unwrap();
+        m.engine.write(ino, b"HELLO", 0).unwrap();
+        content[..5].copy_from_slice(b"HELLO");
+        assert!(m.read_open(ino) == content);
+        m.engine.close(ino, true);
+        m.engine.close(ino, false);
+        assert!(m.get(ino) == content);
+    }
+
+    /// Runs `action` when compressing begins
+    fn once(action: &dyn Fn()) -> impl FnMut() -> bool {
+        let mut left = Some(());
+        move || {
+            if left.take().is_some() {
+                action();
+            }
+            true
+        }
+    }
+
+    #[test]
+    fn rename_and_delete_during_compression() {
+        let m = new();
+        let content = text(500_000);
+        let (a, b) = (m.put("a", &content), m.put("b", &content));
+        let rename = || m.engine.rename(ROOT, "a".as_ref(), ROOT, "c".as_ref(), RenameFlags::empty()).unwrap();
+        m.engine.compress(a, &mut once(&rename)).unwrap();
+        assert!(!m.dir.path().join("a").exists());
+        assert!(m.get(a) == content);
+        let delete = || m.engine.unlink(ROOT, "b".as_ref()).unwrap();
+        let _ = m.engine.compress(b, &mut once(&delete));
+        assert!(!m.dir.path().join("b").exists());
+    }
+
+    #[test]
+    fn file_that_looks_compressed_is_kept() {
+        let m = new();
+        m.put_compressed("file", &text(500_000));
+        let copy = m.raw("file");
+        let ino = m.put("copy", &copy);
+        assert!(m.get(ino) == copy);
+        let m = m.after_crash();
+        let ino = m.find("copy");
+        assert!(m.get(ino) == copy, "a program gets back what it wrote");
+        m.engine.truncate(ino, 1000).unwrap();
+        let m = m.after_crash();
+        assert!(m.get(m.find("copy")) == copy[..1000]);
+    }
+
+    #[test]
+    fn chmod_unreadable_keeps_size() {
+        let m = new();
+        if !m.supports_permissions() {
+            return;
+        }
+        let content = text(500_000);
+        let ino = m.put_compressed("file", &content);
+        m.engine.set_mode(ino, 0o000).unwrap();
+        assert_eq!(m.engine.stat(ino).unwrap().size, 500_000);
+        let m = m.after_crash();
+        let ino = m.find("file");
+        assert_eq!(m.engine.stat(ino).unwrap().size, 500_000);
+        m.engine.set_mode(ino, 0o600).unwrap();
+        assert!(m.get(ino) == content);
+    }
+
+    #[test]
+    fn read_only_directory_can_still_be_written() {
+        let m = new();
+        if !m.supports_permissions() {
+            return;
+        }
+        let mut content = text(500_000);
+        let ino = m.put_compressed("file", &content);
+        fs::set_permissions(m.dir.path(), fs::Permissions::from_mode(0o500)).unwrap();
+        let result = m.engine.open(ino, true, false);
+        fs::set_permissions(m.dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        result.unwrap();
+        m.engine.write(ino, b"HELLO", 0).unwrap();
+        m.engine.close(ino, true);
+        content[..5].copy_from_slice(b"HELLO");
+        assert!(m.get(ino) == content);
+        assert!(m.raw("file") == content);
+    }
+
+    #[test]
+    fn hard_link_unpacks_first() {
+        let m = new();
+        if !m.supports_links() {
+            return;
+        }
+        let content = text(500_000);
+        let ino = m.put_compressed("file", &content);
+        let (linked, meta) = m.engine.link(ino, ROOT, "link".as_ref()).unwrap();
+        assert_eq!((linked, meta.nlink, meta.size), (ino, 2, 500_000));
+        assert!(m.raw("file") == content);
+        assert_eq!(m.compress(ino), Outcome::Skipped);
+        m.engine.unlink(ROOT, "file".as_ref()).unwrap();
+        assert_eq!(m.compress(ino), Outcome::Compressed);
+        assert!(m.is_compressed("link"));
+        assert!(m.get(ino) == content);
+    }
+
+    #[test]
+    fn compressed_file_linked_from_outside() {
+        let m = new();
+        if !m.supports_links() {
+            return;
+        }
+        let mut content = text(500_000);
+        m.put_compressed("file", &content);
+        let m = m.again();
+        fs::hard_link(m.dir.path().join("file"), m.dir.path().join("link")).unwrap();
+        let ino = m.find("file");
+        assert_eq!(m.find("link"), ino);
+        m.engine.open(ino, true, false).unwrap();
+        m.engine.write(ino, b"HELLO", 0).unwrap();
+        m.engine.close(ino, true);
+        content[..5].copy_from_slice(b"HELLO");
+        assert!(m.raw("file") == content);
+        assert!(m.raw("link") == content, "still the same file");
+    }
+
+    #[test]
+    fn small_and_incompressible_files_stay() {
+        let m = new();
+        let small = m.put("small", &text(4096));
+        assert_eq!(m.compress(small), Outcome::Skipped);
+        let content = random(300_000);
+        let ino = m.put("random", &content);
+        assert_eq!(m.compress(ino), Outcome::NotWorthIt);
+        assert!(m.raw("random") == content);
+    }
+
+    #[test]
+    fn incompressible_is_remembered_until_changed() {
+        let m = new();
+        let ino = m.put("random", &random(300_000));
+        assert_eq!(m.compress(ino), Outcome::NotWorthIt);
+        assert_eq!(m.engine.waiting(), 0);
+        m.get(ino);
+        assert_eq!(m.engine.waiting(), 0, "reading does not queue it again");
+        let m = m.again();
+        let ino = m.find("random");
+        m.get(ino);
+        assert_eq!(m.engine.waiting(), 0, "the list says it was checked");
+        m.engine.open(ino, true, true).unwrap();
+        m.engine.write(ino, &text(300_000), 0).unwrap();
+        m.engine.close(ino, true);
+        assert_eq!(m.engine.waiting(), 1);
+        assert_eq!(m.compress(ino), Outcome::Compressed);
+    }
+
+    #[test]
+    fn closed_files_are_queued() {
+        let m = new();
+        let ino = m.put("file", &text(500_000));
+        m.put("small", b"x");
+        assert_eq!(m.engine.waiting(), 1);
+        m.engine.open(ino, false, false).unwrap();
+        assert_eq!(m.engine.waiting(), 0, "not while it is open");
+        m.engine.close(ino, false);
+        assert_eq!(m.engine.waiting(), 1);
+        m.compress(ino);
+        m.get(ino);
+        assert_eq!(m.engine.waiting(), 0);
+    }
+
+    #[test]
+    fn often_changed_file_waits_longer() {
+        let m = new();
+        let ino = m.put("log", &text(500_000));
+        assert_eq!(m.engine.delay(ino), Duration::from_secs(5));
+        for want in [20, 80, 320, 1280, 5120, 5120] {
+            m.compress(ino);
+            m.engine.open(ino, true, false).unwrap();
+            m.engine.close(ino, true);
+            assert_eq!(m.engine.delay(ino), Duration::from_secs(want));
+        }
+    }
+
+    #[test]
+    fn lists_name_compressed_and_checked_files() {
+        let m = new();
+        m.put_compressed("a", &text(500_000));
+        let b = m.put_compressed("b", &text(500_000));
+        let r = m.put("r", &random(300_000));
+        m.compress(r);
+        m.put("new", &text(500_000));
+        assert_eq!(m.list("compressed"), ["a", "b"]);
+        assert_eq!(m.list("checked"), ["r"]);
+        m.engine.open(b, true, false).unwrap();
+        m.engine.close(b, true);
+        assert_eq!(m.list("compressed"), ["a"]);
+    }
+
+    #[test]
+    fn lists_follow_rename_and_delete() {
+        let m = new();
+        m.put_compressed("a", &text(500_000));
+        m.put_compressed("b", &text(500_000));
+        m.put_compressed("c", &text(500_000));
+        let r = m.put("r", &random(300_000));
+        m.compress(r);
+        let rename = |from: &str, to: &str| {
+            m.engine.rename(ROOT, from.as_ref(), ROOT, to.as_ref(), RenameFlags::empty()).unwrap();
+        };
+        m.engine.unlink(ROOT, "a".as_ref()).unwrap();
+        rename("b", "x");
+        assert_eq!(m.list("compressed"), ["c", "x"]);
+        rename("r", "c");
+        assert_eq!(m.list("compressed"), ["x"]);
+        assert_eq!(m.list("checked"), ["c"]);
+        let (sub, _) = m.engine.make_dir(ROOT, "sub".as_ref(), 0o755, me()).unwrap();
+        m.engine.rename(ROOT, "x".as_ref(), sub, "y".as_ref(), RenameFlags::empty()).unwrap();
+        assert_eq!(m.list("compressed"), Vec::<String>::new());
+        let text = fs::read_to_string(m.dir.path().join("sub/.squzefs/compressed")).unwrap();
+        assert!(text.ends_with("\ty\n"), "{text}");
+    }
+
+    #[test]
+    fn lost_lists_do_not_matter() {
+        let m = new();
+        let content = text(500_000);
+        m.put_compressed("file", &content);
+        let m = m.again();
+        fs::remove_dir_all(m.dir.path().join(".squzefs")).unwrap();
+        fs::create_dir(m.dir.path().join("sub")).unwrap();
+        fs::rename(m.dir.path().join("file"), m.dir.path().join("sub/moved")).unwrap();
+        let (sub, _) = m.engine.lookup(ROOT, "sub".as_ref()).unwrap();
+        let (ino, meta) = m.engine.lookup(sub, "moved".as_ref()).unwrap();
+        assert_eq!(meta.size, 500_000);
+        assert!(m.get(ino) == content);
+    }
+
+    #[test]
+    fn stale_lists_do_not_matter() {
+        let m = new();
+        m.put_compressed("a", &text(500_000));
+        let r = m.put("r", &random(300_000));
+        m.compress(r);
+        let m = m.again();
+        // Someone exchanged the files while nothing was mounted
+        let at = |name: &str| m.dir.path().join(name);
+        fs::rename(at("a"), at("t")).unwrap();
+        fs::rename(at("r"), at("a")).unwrap();
+        fs::rename(at("t"), at("r")).unwrap();
+        assert_eq!(m.engine.stat(m.find("a")).unwrap().size, 300_000);
+        assert!(m.get(m.find("a")) == m.raw("a"));
+        assert!(m.get(m.find("r")) == text(500_000));
+    }
+
+    #[test]
+    fn crash_before_lists_are_saved() {
+        let m = new();
+        let content = text(500_000);
+        m.put_compressed("file", &content);
+        let m = m.after_crash();
+        let ino = m.find("file");
+        assert_eq!(m.engine.stat(ino).unwrap().size, 500_000);
+        assert!(m.get(ino) == content);
+    }
+
+    #[test]
+    fn unlinked_open_file_can_be_written() {
+        let m = new();
+        let mut content = text(500_000);
+        let ino = m.put_compressed("file", &content);
+        m.engine.open(ino, false, false).unwrap();
+        m.engine.unlink(ROOT, "file".as_ref()).unwrap();
+        assert!(m.read_open(ino) == content);
+        m.engine.open(ino, true, false).unwrap();
+        m.engine.write(ino, b"HELLO", 0).unwrap();
+        content[..5].copy_from_slice(b"HELLO");
+        assert!(m.read_open(ino) == content);
+        m.engine.close(ino, true);
+        m.engine.close(ino, false);
+        assert_eq!(m.engine.waiting(), 0);
+        assert_eq!(m.list("compressed"), Vec::<String>::new());
+        let left: Vec<_> = fs::read_dir(m.dir.path()).unwrap().map(|e| e.unwrap().file_name()).collect();
+        assert!(left.is_empty() || left == [".squzefs"], "{left:?}");
+    }
+
+    #[test]
+    fn damaged_file_is_an_error_not_wrong_data() {
+        let m = new();
+        let ino = m.put_compressed("file", &text(500_000));
+        let path = m.dir.path().join("file");
+        let mut raw = fs::read(&path).unwrap();
+        raw[5000] ^= 0xff;
+        fs::write(&path, raw).unwrap();
+        m.engine.open(ino, false, false).unwrap();
+        let error = m.engine.read(ino, &mut [0; 100], 0).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        m.engine.close(ino, false);
+        // It must not be replaced by half of its content
+        assert!(m.engine.open(ino, true, false).is_err());
+        assert!(m.is_compressed("file"));
+    }
+
+    #[test]
+    fn no_temporary_files_are_left() {
+        let m = new();
+        let ino = m.put_compressed("file", &text(500_000));
+        m.compress(m.put("random", &random(300_000)));
+        m.engine.open(ino, true, false).unwrap();
+        m.engine.close(ino, true);
+        m.engine.save_lists();
+        let mut names: Vec<_> = fs::read_dir(m.dir.path().join(".squzefs"))
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        assert_eq!(names, ["checked", "compressed"]);
+    }
+}

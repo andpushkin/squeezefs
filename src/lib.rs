@@ -1,8 +1,10 @@
+pub mod engine;
 pub mod format;
 pub mod idle;
 pub mod index;
 pub mod lower;
 pub mod policy;
+pub mod queue;
 pub mod tree;
 
 /// A temporary directory on the filesystem that `SQUEEZEFS_TEST_DIR` chooses
