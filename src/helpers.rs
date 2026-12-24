@@ -128,11 +128,17 @@ impl Slow {
 
     pub fn took(&self, time: Duration, expected: Duration) {
         if time > expected {
-            // Once can be a coincidence, like another program that got the processor
-            let (now, stays) = (now(), STAYS_SLOW.as_micros() as u64);
-            if now - self.last.swap(now, Ordering::Relaxed) < stays {
-                self.until.store(now + stays, Ordering::Relaxed);
-            }
+            self.was_slow(now());
+        }
+    }
+
+    fn was_slow(&self, now: u64) {
+        let stays = STAYS_SLOW.as_micros() as u64;
+        // Once can be a coincidence, like another program that got the processor
+        let last = self.last.swap(now, Ordering::Relaxed);
+        // Another thread may have looked at the clock later and still have been here first
+        if now.saturating_sub(last) < stays {
+            self.until.store(now + stays, Ordering::Relaxed);
         }
     }
 }
@@ -195,6 +201,15 @@ mod tests {
         helpers.run(move || tx.send(()).unwrap());
         rx.recv_timeout(Duration::from_secs(5)).unwrap();
         helpers.finish();
+    }
+
+    #[test]
+    fn helpers_can_report_in_any_order() {
+        let slow = Slow::default();
+        let now = now() + 1000;
+        slow.was_slow(now);
+        slow.was_slow(now - 5);
+        assert!(slow.is_slow());
     }
 
     #[test]
