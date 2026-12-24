@@ -101,6 +101,10 @@ impl Crew {
         scope: &'scope Scope<'scope, '_>,
         work: impl FnOnce() + Send + 'scope,
     ) -> bool {
+        // One too many, also if only for a moment, could make a helper leave
+        if self.places.load(Ordering::Relaxed) >= self.room() {
+            return false;
+        }
         if self.places.fetch_add(1, Ordering::Relaxed) >= self.room() {
             self.places.fetch_sub(1, Ordering::Relaxed);
             return false;
@@ -194,6 +198,7 @@ mod tests {
     use super::*;
     use std::sync::atomic::AtomicBool;
     use std::thread::sleep;
+    use std::time::Instant;
 
     #[test]
     fn everything_is_done_once_and_in_order() {
@@ -218,10 +223,15 @@ mod tests {
     #[test]
     fn as_many_as_there_is_room_for() {
         let crew = Crew::new(3);
-        let (now, most) = (AtomicUsize::new(0), AtomicUsize::new(0));
+        let (now, most, wanted) = (AtomicUsize::new(0), AtomicUsize::new(0), AtomicUsize::new(3));
+        let end = Instant::now() + Duration::from_secs(20);
         let work = |_| {
             most.fetch_max(now.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
-            sleep(Duration::from_millis(20));
+            // New threads can need long if the machine is busy
+            while most.load(Ordering::SeqCst) < wanted.load(Ordering::SeqCst) && Instant::now() < end {
+                sleep(Duration::from_millis(1));
+            }
+            sleep(Duration::from_millis(5));
             now.fetch_sub(1, Ordering::SeqCst);
             Ok(true)
         };
@@ -229,6 +239,7 @@ mod tests {
         assert_eq!(most.swap(0, Ordering::SeqCst), 3);
         crew.each(12, 5, &mut || true, &work).unwrap();
         assert_eq!(most.swap(0, Ordering::SeqCst), 3, "5 for each of the first two, the rest for the third");
+        wanted.store(1, Ordering::SeqCst);
         crew.each(5, 5, &mut || true, &work).unwrap();
         assert_eq!(most.swap(0, Ordering::SeqCst), 1);
         // Work inside of work gets no second place, and still gets done without room
@@ -241,36 +252,37 @@ mod tests {
     #[test]
     fn room_can_change_meanwhile() {
         let crew = Crew::new(4);
-        let (now, most) = (AtomicUsize::new(0), [const { AtomicUsize::new(0) }; 3]);
-        let work = |i: usize| {
-            most[i / 40].fetch_max(now.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
-            // Those that began before may still be there at 40 and 80
-            match i {
-                30 => crew.set_room(1),
-                70 => crew.set_room(3),
+        // First until 4 work at once, then until one is left, then until there are 3
+        let (stage, now, most) = (AtomicUsize::new(0), AtomicUsize::new(0), AtomicUsize::new(0));
+        let work = |_| {
+            let together = now.fetch_add(1, Ordering::SeqCst) + 1;
+            match stage.load(Ordering::SeqCst) {
+                0 if together == 4 => {
+                    crew.set_room(1);
+                    stage.store(1, Ordering::SeqCst);
+                }
+                1 if crew.places.load(Ordering::SeqCst) == 1 => {
+                    crew.set_room(3);
+                    stage.store(2, Ordering::SeqCst);
+                }
+                2 => {
+                    most.fetch_max(together, Ordering::SeqCst);
+                }
                 _ => {}
             }
-            sleep(Duration::from_millis(5));
+            sleep(Duration::from_millis(1));
             now.fetch_sub(1, Ordering::SeqCst);
             Ok(true)
         };
-        assert!(crew.each(120, 1, &mut || true, &work).unwrap());
-        assert_eq!(most[0].load(Ordering::SeqCst), 4);
-        assert_eq!(most[2].load(Ordering::SeqCst), 3);
-        let alone = AtomicUsize::new(0);
-        crew.set_room(4);
-        let work = |i: usize| {
-            if i == 10 {
-                crew.set_room(1);
-            }
-            if i > 20 {
-                alone.fetch_max(crew.places.load(Ordering::Relaxed), Ordering::Relaxed);
-            }
-            sleep(Duration::from_millis(5));
-            Ok(true)
+        let end = Instant::now() + Duration::from_secs(20);
+        let mut more = 20;
+        let go_on = &mut || {
+            // Some more, to see that it stays like that
+            more -= usize::from(most.load(Ordering::SeqCst) >= 3);
+            more > 0 && Instant::now() < end
         };
-        assert!(crew.each(40, 1, &mut || true, &work).unwrap());
-        assert_eq!(alone.into_inner(), 1);
+        assert!(!crew.each(1_000_000, 1, go_on, &work).unwrap());
+        assert_eq!((stage.into_inner(), most.into_inner()), (2, 3));
     }
 
     #[test]
