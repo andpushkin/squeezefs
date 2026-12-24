@@ -99,6 +99,9 @@ for fs in "${!jobs[@]}"; do
     echo "$fs: $verdict, $count tests"
     grep -h '^skipped' "$work/$fs.log" | sort | uniq -c | sed 's/^ */    /' || true
     grep -ho 'room for .*' "$work/$fs.log" | sed 's/^/    /' || true
-    [ $verdict = passed ] || grep -hE 'panicked|FAILED|left:|right:|error' -A2 "$work/$fs.log" | head -60
+    [ $verdict = passed ] && continue
+    grep -hE 'panicked|FAILED|left:|right:|error' -A2 "$work/$fs.log" | head -60
+    # A filesystem with a problem of its own turns itself to read-only, for example
+    "${sudo[@]}" dmesg 2>/dev/null | grep -iE "$fs|loop[0-9]|I/O error" | tail -20 | sed 's/^/    kernel: /' || true
 done
 exit $result

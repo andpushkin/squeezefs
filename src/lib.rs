@@ -23,3 +23,18 @@ fn test_dir() -> tempfile::TempDir {
         None => tempfile::tempdir().unwrap(),
     }
 }
+
+/// Opens a directory that was just closed. Another test that starts a program right now holds a
+/// copy of our lock until exec.
+#[cfg(test)]
+fn open_again(dir: &std::path::Path) -> lower::Lower {
+    let start = std::time::Instant::now();
+    loop {
+        match lower::Lower::open(dir) {
+            Err(error) if error.kind() == std::io::ErrorKind::ResourceBusy && start.elapsed().as_secs() < 5 => {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            result => return result.unwrap(),
+        }
+    }
+}

@@ -1790,7 +1790,7 @@ pub fn times(access: Option<(i64, u32)>, modification: Option<(i64, u32)>) -> Ti
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_dir;
+    use crate::{open_again, test_dir};
     use std::fs;
     use std::io::Read;
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
@@ -1806,7 +1806,7 @@ mod tests {
     }
 
     fn mount(dir: TempDir) -> Mount {
-        let engine = Engine::new(Lower::open(dir.path()).unwrap(), options());
+        let engine = Engine::new(open_again(dir.path()), options());
         Mount { dir, engine }
     }
 
@@ -2917,7 +2917,7 @@ mod tests {
         let Mount { dir, engine } = m.again();
         drop(engine);
         fs::write(dir.path().join("restored"), &raw).unwrap();
-        let engine = Engine::new(Lower::open(dir.path()).unwrap(), Options { recheck: true, ..options() });
+        let engine = Engine::new(open_again(dir.path()), Options { recheck: true, ..options() });
         let m = Mount { dir, engine };
         let size = |m: &Mount| m.engine.lookup(ROOT, "restored".as_ref()).unwrap().1.size;
         assert_eq!(size(&m), 500_000);

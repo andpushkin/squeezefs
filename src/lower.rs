@@ -572,7 +572,7 @@ mod tests {
         let error = Lower::open(dir.path()).err().expect("two at once");
         assert_eq!(error.kind(), io::ErrorKind::ResourceBusy);
         drop(first);
-        Lower::open(dir.path()).unwrap();
+        crate::open_again(dir.path());
     }
 
     #[test]
