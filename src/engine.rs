@@ -197,6 +197,10 @@ impl Engine {
         entry == Some(Checked { size: meta.size, mtime: meta.mtime })
     }
 
+    pub fn has_unsaved_lists(&self) -> bool {
+        !self.unsaved.lock().unwrap().is_empty()
+    }
+
     pub fn save_lists(&self) {
         let folders = std::mem::take(&mut *self.unsaved.lock().unwrap());
         for folder in folders {

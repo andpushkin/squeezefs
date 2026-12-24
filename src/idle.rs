@@ -70,18 +70,29 @@ impl Sample {
 /// Lets one thread work only while the rest of the machine is idle
 pub struct Gate {
     threshold: f64,
+    idle: bool,
     last: Sample,
 }
 
 impl Gate {
     /// `threshold` is the share of all processors that others may use. 1 and more never waits.
     pub fn new(threshold: f64) -> Gate {
-        Gate { threshold, last: Sample::now() }
+        Gate { threshold, idle: false, last: Sample::now() }
     }
 
-    /// Returns true once the machine is idle, false if `stop` says so first.
-    pub fn wait_idle(&mut self, stop: &dyn Fn() -> bool) -> bool {
-        while self.threshold < 1.0 {
+    /// To be called before each short piece of work. Waits while the machine is busy.
+    /// False if `stop` says so.
+    pub fn pass(&mut self, stop: &dyn Fn() -> bool) -> bool {
+        if self.threshold >= 1.0 {
+            return !stop();
+        }
+        // While working, the time since the last look tells the load. What it was long ago
+        // does not matter.
+        let age = self.last.at.elapsed();
+        if self.idle && (age < PERIOD || age < PERIOD * 3 && self.look()) {
+            return !stop();
+        }
+        loop {
             self.last = Sample::now();
             while self.last.at.elapsed() < PERIOD {
                 if stop() {
@@ -89,27 +100,18 @@ impl Gate {
                 }
                 sleep(PERIOD / 10);
             }
-            let now = Sample::now();
-            let load = now.load_since(self.last);
-            self.last = now;
-            if load < self.threshold {
-                break;
+            if self.look() {
+                return !stop();
             }
         }
-        !stop()
     }
 
-    /// For use between short pieces of work. Waits if the machine became busy.
-    pub fn pause_if_busy(&mut self, stop: &dyn Fn() -> bool) -> bool {
-        if self.threshold < 1.0 && self.last.at.elapsed() >= PERIOD {
-            let now = Sample::now();
-            let load = now.load_since(self.last);
-            self.last = now;
-            if load >= self.threshold {
-                return self.wait_idle(stop);
-            }
-        }
-        !stop()
+    /// Whether the machine was idle since the last look
+    fn look(&mut self) -> bool {
+        let now = Sample::now();
+        self.idle = now.load_since(self.last) < self.threshold;
+        self.last = now;
+        self.idle
     }
 }
 
@@ -158,8 +160,8 @@ mod tests {
     fn full_threshold_never_waits() {
         let start = Instant::now();
         let mut gate = Gate::new(1.0);
-        assert!(gate.wait_idle(&|| false));
-        assert!(gate.pause_if_busy(&|| false));
+        assert!(gate.pass(&|| false));
+        assert!(gate.pass(&|| false));
         assert!(start.elapsed() < Duration::from_millis(500));
     }
 
@@ -168,7 +170,19 @@ mod tests {
         let start = Instant::now();
         // Load is never below 0
         let mut gate = Gate::new(0.0);
-        assert!(!gate.wait_idle(&|| start.elapsed() > Duration::from_millis(300)));
+        assert!(!gate.pass(&|| start.elapsed() > Duration::from_millis(300)));
         assert!(start.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn many_small_files_do_not_wait_each() {
+        let mut gate = Gate::new(0.5);
+        gate.idle = true; // As after a first look at an idle machine
+        gate.last = Sample::now();
+        let start = Instant::now();
+        for _ in 0..1000 {
+            assert!(gate.pass(&|| false));
+        }
+        assert!(start.elapsed() < Duration::from_millis(500));
     }
 }

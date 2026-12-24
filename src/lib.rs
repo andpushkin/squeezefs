@@ -7,6 +7,7 @@ pub mod lower;
 pub mod policy;
 pub mod queue;
 pub mod tree;
+pub mod worker;
 
 /// A temporary directory on the filesystem that `SQUEEZEFS_TEST_DIR` chooses
 #[cfg(test)]
