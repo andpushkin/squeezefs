@@ -1502,8 +1502,10 @@ impl Engine {
 
     /// Our lists do not count as content of a folder. Call with the tree locked for writing.
     fn clear_folder(&self, tree: &Tree<Node>, parent: u64, name: &OsStr, path: &Path) -> io::Result<()> {
-        self.lower.remove_hidden_if_alone(path)?;
-        if let Some(node) = tree.child(parent, name).and_then(|ino| tree.get(ino)) {
+        // A folder with content stays, and then its lists are still needed
+        if self.lower.remove_hidden_if_alone(path)?
+            && let Some(node) = tree.child(parent, name).and_then(|ino| tree.get(ino))
+        {
             *node.lists.lock().unwrap() = None;
         }
         Ok(())
@@ -2655,6 +2657,27 @@ mod tests {
         let folder = m.find("folder");
         sizes(&m, ROOT, &[("plain", 500_000)]);
         sizes(&m, folder, &[("c", 5000)]);
+    }
+
+    #[test]
+    fn folder_that_stays_keeps_its_lists() {
+        let m = new();
+        for name in ["full", "other"] {
+            let (folder, _) = m.engine.make_dir(ROOT, name.as_ref(), 0o755, me()).unwrap();
+            m.put("x", b"plain");
+            m.engine.rename(ROOT, "x".as_ref(), folder, "x".as_ref(), RenameFlags::empty()).unwrap();
+        }
+        let full = m.find("full");
+        // Not saved yet, so only we know it
+        let knows_all = || m.engine.with_lists(&m.engine.tree.read().unwrap(), full, |lists| lists.complete).unwrap();
+        assert!(knows_all());
+        assert!(m.engine.remove_dir(ROOT, "full".as_ref()).is_err());
+        assert!(knows_all(), "after rmdir");
+        assert!(m.engine.rename(ROOT, "other".as_ref(), ROOT, "full".as_ref(), RenameFlags::empty()).is_err());
+        assert!(knows_all(), "after rename");
+        m.engine.unlink(full, "x".as_ref()).unwrap();
+        m.engine.remove_dir(ROOT, "full".as_ref()).unwrap();
+        assert!(m.engine.lookup(ROOT, "full".as_ref()).is_err());
     }
 
     #[test]

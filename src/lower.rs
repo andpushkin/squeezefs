@@ -325,11 +325,13 @@ impl Lower {
     }
 
     /// Before a folder is removed: it counts as empty if only the hidden folder is left.
-    pub fn remove_hidden_if_alone(&self, folder: &Path) -> io::Result<()> {
-        if self.list(folder)?.iter().all(|(name, _)| self.is_hidden(name)) {
+    /// Returns whether it is empty now.
+    pub fn remove_hidden_if_alone(&self, folder: &Path) -> io::Result<bool> {
+        let alone = self.list(folder)?.iter().all(|(name, _)| self.is_hidden(name));
+        if alone {
             self.remove_hidden(folder);
         }
-        Ok(())
+        Ok(alone)
     }
 
     // Extended attributes have no calls relative to a directory, /proc leads there
@@ -584,8 +586,8 @@ mod tests {
         }
         fs::write(dir.path().join("full/file"), "x").unwrap();
         let lower = Lower::open(dir.path()).unwrap();
-        lower.remove_hidden_if_alone(Path::new("empty")).unwrap();
-        lower.remove_hidden_if_alone(Path::new("full")).unwrap();
+        assert!(lower.remove_hidden_if_alone(Path::new("empty")).unwrap());
+        assert!(!lower.remove_hidden_if_alone(Path::new("full")).unwrap());
         fs::remove_dir(dir.path().join("empty")).unwrap();
         assert!(dir.path().join("full").join(HIDDEN).join("compressed").exists());
     }
