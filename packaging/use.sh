@@ -17,6 +17,8 @@ tar.gz)
     tar xzf /dist/*.tar.gz -C /tmp
     mkdir -p /usr/bin
     mv /tmp/squeezefs-*/squeezefs /usr/bin/
+    mkdir -p /sbin
+    ln -s /usr/bin/squeezefs /sbin/mount.squeezefs
     ;;
 esac
 
@@ -42,6 +44,17 @@ squeezefs status /data
 umount /data
 [ "$(wc -c </data/numbers)" -lt 1000000 ]
 if command -v zstd; then [ "$(zstd -dc </data/numbers | sha256sum)" = "$before" ]; fi
+
+# The same as a permanent folder
+echo '/data /data squeezefs allow_other,nofail,level=3 0 0' >>/etc/fstab
+soon mount /data
+[ "$(sha256sum </data/numbers)" = "$before" ]
+chmod 777 /data
+su -s /bin/sh -c 'echo mine >/data/other && cat /data/other && test -O /data/other' nobody
+mount -a
+[ "$(grep -c ' /data fuse.squeezefs ' /proc/mounts)" = 1 ]
+umount /data
+[ "$(cat /data/other)" = mine ]
 soon squeezefs decompress /data
 [ "$(sha256sum </data/numbers)" = "$before" ]
 squeezefs --version

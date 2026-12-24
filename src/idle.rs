@@ -3,7 +3,7 @@
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
-use rustix::time::{ClockId, clock_gettime};
+use crate::crew::Crew;
 
 /// How long the load is measured
 const PERIOD: Duration = Duration::from_secs(1);
@@ -52,10 +52,10 @@ struct Sample {
 }
 
 impl Sample {
-    fn now() -> Sample {
-        let own = clock_gettime(ClockId::ThreadCPUTime);
-        let own = own.tv_sec as f64 + own.tv_nsec as f64 / 1e9;
-        Sample { at: Instant::now(), cpu: CpuTimes::now(), own_ticks: own * TICKS_PER_SECOND }
+    fn now(crew: &Crew) -> Sample {
+        crew.count();
+        let own_ticks = crew.cpu_time().as_secs_f64() * TICKS_PER_SECOND;
+        Sample { at: Instant::now(), cpu: CpuTimes::now(), own_ticks }
     }
 
     fn load_since(self, before: Sample) -> f64 {
@@ -67,17 +67,18 @@ impl Sample {
     }
 }
 
-/// Lets one thread work only while the rest of the machine is idle
-pub struct Gate {
+/// Lets a crew work only while the rest of the machine is idle
+pub struct Gate<'a> {
+    crew: &'a Crew,
     threshold: f64,
     idle: bool,
     last: Sample,
 }
 
-impl Gate {
+impl Gate<'_> {
     /// `threshold` is the share of all processors that others may use. 1 and more never waits.
-    pub fn new(threshold: f64) -> Gate {
-        Gate { threshold, idle: false, last: Sample::now() }
+    pub fn new(crew: &Crew, threshold: f64) -> Gate<'_> {
+        Gate { crew, threshold, idle: false, last: Sample::now(crew) }
     }
 
     /// To be called before each short piece of work. Waits while the machine is busy.
@@ -93,7 +94,7 @@ impl Gate {
             return !stop();
         }
         loop {
-            self.last = Sample::now();
+            self.last = Sample::now(self.crew);
             while self.last.at.elapsed() < PERIOD {
                 if stop() {
                     return false;
@@ -108,7 +109,7 @@ impl Gate {
 
     /// Whether the machine was idle since the last look
     fn look(&mut self) -> bool {
-        let now = Sample::now();
+        let now = Sample::now(self.crew);
         self.idle = now.load_since(self.last) < self.threshold;
         self.last = now;
         self.idle
@@ -159,7 +160,8 @@ mod tests {
     #[test]
     fn full_threshold_never_waits() {
         let start = Instant::now();
-        let mut gate = Gate::new(1.0);
+        let crew = Crew::new(1);
+        let mut gate = Gate::new(&crew, 1.0);
         assert!(gate.pass(&|| false));
         assert!(gate.pass(&|| false));
         assert!(start.elapsed() < Duration::from_millis(500));
@@ -169,16 +171,18 @@ mod tests {
     fn waiting_can_be_stopped() {
         let start = Instant::now();
         // Load is never below 0
-        let mut gate = Gate::new(0.0);
+        let crew = Crew::new(1);
+        let mut gate = Gate::new(&crew, 0.0);
         assert!(!gate.pass(&|| start.elapsed() > Duration::from_millis(300)));
         assert!(start.elapsed() < Duration::from_secs(2));
     }
 
     #[test]
     fn many_small_files_do_not_wait_each() {
-        let mut gate = Gate::new(0.5);
+        let crew = Crew::new(1);
+        let mut gate = Gate::new(&crew, 0.5);
         gate.idle = true; // As after a first look at an idle machine
-        gate.last = Sample::now();
+        gate.last = Sample::now(&crew);
         let start = Instant::now();
         for _ in 0..1000 {
             assert!(gate.pass(&|| false));

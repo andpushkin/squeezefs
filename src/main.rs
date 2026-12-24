@@ -1,3 +1,4 @@
+use std::ffi::OsString;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -5,13 +6,14 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use clap::{Args, Parser, Subcommand};
+use fuser::MountOption;
 use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
 use rustix::stdio::{dup2_stderr, dup2_stdin, dup2_stdout};
 use squeezefs::engine::{Engine, Options};
 use squeezefs::fs::{Wishes, mount as mount_engine};
 use squeezefs::lower::Lower;
 use squeezefs::worker::Worker;
-use squeezefs::{logging, tools};
+use squeezefs::{crew, logging, tools};
 
 /// Compresses the files of a directory after they were closed, while the processor is idle.
 ///
@@ -42,7 +44,7 @@ struct Mount {
     /// Where to show them. Without it they are shown in SOURCE itself.
     mountpoint: Option<PathBuf>,
     /// zstd level: higher saves more space and takes longer, reading is as fast
-    #[arg(long, default_value_t = 9, value_parser = clap::value_parser!(i32).range(1..=22))]
+    #[arg(long, default_value_t = 5, value_parser = clap::value_parser!(i32).range(1..=22))]
     level: i32,
     /// Seconds that a file must stay closed before it is compressed
     #[arg(long, default_value_t = 5, value_parser = clap::value_parser!(u64).range(..=86400))]
@@ -67,6 +69,10 @@ struct Mount {
     /// were moved or restored in SOURCE while it was not mounted
     #[arg(long)]
     recheck: bool,
+    /// Options as in /etc/fstab: those above with `_` for `-` and without `--`, and ro, noatime,
+    /// nosuid, nodev, noexec
+    #[arg(short = 'o', value_name = "OPTIONS", value_delimiter = ',')]
+    options: Vec<String>,
     /// Stay in the foreground
     #[arg(short, long)]
     foreground: bool,
@@ -75,14 +81,73 @@ struct Mount {
     verbose: bool,
 }
 
+/// Sorts what `mount` gives us from /etc/fstab: arguments for ourselves, and what is up to the kernel.
+fn sort_options(options: &[String]) -> (Vec<String>, Vec<MountOption>) {
+    let (mut ours, mut flags) = (Vec::new(), Vec::new());
+    for option in options {
+        flags.push(match option.as_str() {
+            "ro" => MountOption::RO,
+            "rw" => MountOption::RW,
+            "noatime" => MountOption::NoAtime,
+            "atime" => MountOption::Atime,
+            "nosuid" => MountOption::NoSuid,
+            "suid" => MountOption::Suid,
+            "nodev" => MountOption::NoDev,
+            "dev" => MountOption::Dev,
+            "noexec" => MountOption::NoExec,
+            "exec" => MountOption::Exec,
+            // For `mount` and systemd, which mostly keep them to themselves
+            "" | "defaults" | "auto" | "noauto" | "nofail" | "_netdev" | "user" | "nouser" | "users"
+            | "relatime" => continue,
+            other if other.starts_with("x-") || other.starts_with("user=") => continue,
+            other => {
+                let (name, value) = other.split_once('=').map_or((other, None), |(name, value)| (name, Some(value)));
+                let value = value.map(|value| format!("={value}")).unwrap_or_default();
+                ours.push(format!("--{}{value}", name.replace('_', "-")));
+                continue;
+            }
+        });
+    }
+    (ours, flags)
+}
+
+/// The arguments, without what only `mount` means when it calls us as `mount.squeezefs`.
+/// `None` if it only wants to know what would happen.
+fn arguments() -> Option<Vec<OsString>> {
+    let mut arguments = std::env::args_os();
+    let name = std::env::args_os().next().map(PathBuf::from).unwrap_or_default();
+    if name.file_name().is_none_or(|name| name != "mount.squeezefs") {
+        return Some(arguments.collect());
+    }
+    let mut kept = Vec::new();
+    while let Some(argument) = arguments.next() {
+        match argument.to_str() {
+            Some("-f") => return None,
+            Some("-n" | "-s") => {}
+            // With a value: the namespace and the type
+            Some("-N" | "-t") => drop(arguments.next()),
+            Some("-o") => kept.extend([argument].into_iter().chain(arguments.next())),
+            _ => kept.push(argument),
+        }
+    }
+    Some(kept)
+}
+
 fn main() -> ExitCode {
-    let cli = Cli::parse();
+    let Some(mut arguments) = arguments() else { return ExitCode::SUCCESS };
+    let mut cli = Cli::parse_from(&arguments);
+    let (ours, flags) = sort_options(&cli.mount.options);
+    if !ours.is_empty() {
+        // Checked in the same way as if they had been given like that
+        arguments.extend(ours.into_iter().map(OsString::from));
+        cli = Cli::parse_from(&arguments);
+    }
     logging::start(cli.mount.verbose);
     let (path, result) = match (&cli.command, &cli.mount.source) {
         (Some(Command::Status { path }), _) => (path, tools::status(path).map(|()| true)),
         (Some(Command::Compress { path }), _) => (path, tools::compress(path)),
         (Some(Command::Decompress { source }), _) => (source, tools::decompress(source)),
-        (None, Some(source)) => (source, mount(source, &cli.mount).map(|()| true)),
+        (None, Some(source)) => (source, mount(source, &cli.mount, flags).map(|()| true)),
         (None, None) => {
             eprintln!("squeezefs: which directory? See squeezefs --help");
             return ExitCode::from(2);
@@ -98,7 +163,7 @@ fn main() -> ExitCode {
     }
 }
 
-fn mount(source: &Path, args: &Mount) -> io::Result<()> {
+fn mount(source: &Path, args: &Mount, flags: Vec<MountOption>) -> io::Result<()> {
     let source = source.canonicalize()?;
     let mountpoint = match &args.mountpoint {
         Some(mountpoint) => mountpoint.canonicalize()?,
@@ -121,12 +186,15 @@ fn mount(source: &Path, args: &Mount) -> io::Result<()> {
         min_saving: f64::from(args.min_saving) / 100.0,
         delay: Duration::from_secs(args.delay),
         recheck: args.recheck,
+        threads: crew::processors(),
     };
     let engine = Arc::new(Engine::new(Lower::open(&source)?, options));
+    let read_only = flags.contains(&MountOption::RO);
     let wishes = Wishes {
         allow_other: args.allow_other,
         write_cache: args.write_cache,
         busy_wait: !args.no_busy_wait,
+        flags,
     };
     // One that comes right after mounting must unmount too
     let signals = hold_signals();
@@ -137,6 +205,10 @@ fn mount(source: &Path, args: &Mount) -> io::Result<()> {
         go_to_background()?;
     }
     unmount_on_signals(signals, session.unmount_callable())?;
+    if read_only {
+        // Then nothing changes below either
+        return session.run();
+    }
     let worker = Worker::start(engine.clone(), f64::from(args.idle_threshold) / 100.0)?;
     let result = session.run();
     drop(worker);

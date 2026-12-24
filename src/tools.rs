@@ -6,12 +6,13 @@ use std::io;
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use rustix::fs::{FileType, XattrFlags, getxattr, setxattr};
 use rustix::io::Errno;
 
+use crate::crew;
 use crate::engine::{Engine, Options};
 use crate::fs::{COMPRESS, QUEUE, STORED};
 use crate::lower::Lower;
@@ -153,35 +154,52 @@ pub fn decompress(path: &Path) -> io::Result<bool> {
     if is_mounted(path) {
         return Err(io::Error::other("is mounted, unmount it first"));
     }
-    let options = Options { level: 1, min_saving: 0.0, delay: Duration::ZERO, recheck: true };
+    let threads = crew::processors();
+    let options = Options { level: 1, min_saving: 0.0, delay: Duration::ZERO, recheck: true, threads };
     let engine = Engine::new(Lower::open(path)?, options);
-    let (mut done, mut failed) = (0, 0);
-    decompress_folder(&engine, ROOT, path, &mut done, &mut failed)?;
-    println!("Decompressed {}", files(done));
-    Ok(failed == 0)
+    let [done, failed] = [const { AtomicU64::new(0) }; 2];
+    decompress_folder(&engine, ROOT, path, &done, &failed)?;
+    println!("Decompressed {}", files(done.into_inner()));
+    Ok(failed.into_inner() == 0)
 }
 
-fn decompress_folder(engine: &Engine, folder: u64, path: &Path, done: &mut u64, failed: &mut u64) -> io::Result<()> {
-    let before = *failed;
-    for (_, kind, name) in engine.entries(folder)? {
-        let path = path.join(&name);
-        let mut decompress = || {
-            let (ino, _) = engine.lookup(folder, &name)?;
+/// Returns whether nothing is left that needs squeezefs.
+fn decompress_folder(
+    engine: &Engine,
+    folder: u64,
+    path: &Path,
+    done: &AtomicU64,
+    failed: &AtomicU64,
+) -> io::Result<bool> {
+    let entries = engine.entries(folder)?;
+    let all_plain = AtomicBool::new(true);
+    engine.urgent_crew().each(entries.len(), 1, &mut || true, &|index| {
+        let (_, kind, name) = &entries[index];
+        let path = path.join(name);
+        let decompress = || {
+            let (ino, _) = engine.lookup(folder, name)?;
             let result = match kind {
                 FileType::Directory => decompress_folder(engine, ino, &path, done, failed),
-                FileType::RegularFile => engine.unpack(ino).map(|unpacked| *done += u64::from(unpacked)),
-                _ => Ok(()),
+                FileType::RegularFile => engine.unpack(ino).map(|unpacked| {
+                    done.fetch_add(u64::from(unpacked), Ordering::Relaxed);
+                    true
+                }),
+                _ => Ok(true),
             };
             engine.forget(ino, 1);
             result
         };
-        if let Err(error) = decompress() {
+        let plain = decompress().unwrap_or_else(|error| {
             eprintln!("squeezefs: {}: {error}", path.display());
-            *failed += 1;
-        }
-    }
-    if *failed == before {
+            failed.fetch_add(1, Ordering::Relaxed);
+            false
+        });
+        all_plain.fetch_and(plain, Ordering::Relaxed);
+        Ok(true)
+    })?;
+    let all_plain = all_plain.into_inner();
+    if all_plain {
         engine.remove_lists(folder);
     }
-    Ok(())
+    Ok(all_plain)
 }

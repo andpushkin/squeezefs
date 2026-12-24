@@ -1,3 +1,4 @@
+pub mod crew;
 pub mod direct;
 pub mod engine;
 pub mod format;

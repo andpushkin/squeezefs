@@ -18,13 +18,14 @@ use std::ops::{Deref, DerefMut};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, RwLock, TryLockError};
 use std::time::{Duration, Instant};
 
 use rustix::fs::{self as rfs, AtFlags, FileType, Mode, OFlags, RenameFlags, Timespec, Timestamps};
 use rustix::io::{Errno, ReadWriteFlags};
 
+use crate::crew::Crew;
 use crate::format::{self, HEADER_LEN, NotOverwritten, Packed, Reader};
 use crate::helpers::Helpers;
 use crate::index::{Checked, Compressed, Index};
@@ -42,6 +43,8 @@ pub struct Options {
     pub delay: Duration,
     /// Do not rely on the lists being complete
     pub recheck: bool,
+    /// How many may compress or unpack at the same time
+    pub threads: usize,
 }
 
 /// Who a new file belongs to
@@ -206,8 +209,12 @@ pub struct Engine {
     unsaved: Mutex<BTreeSet<u64>>,
     /// Folders whose saved lists may be incomplete
     unsure: Mutex<BTreeSet<u64>>,
-    /// A file from the queue is being compressed
-    working: AtomicBool,
+    /// How many files from the queue are being compressed
+    working: AtomicUsize,
+    /// Those who compress
+    crew: Crew,
+    /// Those who unpack files because a program waits
+    urgent: Crew,
     queue: Queue,
     helpers: Helpers,
     /// The filesystem below cannot say whether data is in memory
@@ -292,11 +299,13 @@ impl Engine {
         let tree = Tree::new(Node::default(), lower.case_insensitive());
         Engine {
             lower,
+            crew: Crew::new(options.threads),
+            urgent: Crew::new(options.threads),
             options,
             tree: RwLock::new(tree),
             unsaved: Mutex::default(),
             unsure: Mutex::default(),
-            working: AtomicBool::new(false),
+            working: AtomicUsize::new(0),
             queue: Queue::default(),
             helpers: Helpers::new(16),
             cannot_tell: AtomicBool::new(false),
@@ -775,7 +784,7 @@ impl Engine {
         node.version.fetch_add(1, Ordering::Relaxed);
         let temp = self.temp(ino)?;
         if !empty {
-            format::unpack(reader, &temp.file)?;
+            format::unpack(reader, &temp.file, &self.urgent)?;
         }
         let file = self.install(ino, temp, reader.file(), &meta, false)?;
         state.backing = Some(Arc::new(Backing { data: Data::Plain(file), read: true, write: true }));
@@ -797,7 +806,7 @@ impl Engine {
         }
         let meta = Meta::of(&file)?;
         let temp = self.temp(ino)?;
-        format::pack(&file, &temp.file, 1, u64::MAX, &mut || true)?;
+        format::pack(&file, &temp.file, 1, u64::MAX, &self.urgent, &mut || true)?;
         let _arrival = self.announce_here(ino)?;
         let packed = self.install(ino, temp, &file, &meta, true)?;
         state.backing = Reader::open(packed)?.map(|reader| Arc::new(Backing::packed(reader)));
@@ -1178,16 +1187,24 @@ impl Engine {
         self.options.delay * 4u32.pow(rewrites.min(5))
     }
 
-    /// How many files wait to be compressed, with the one that is being compressed
+    /// How many files wait to be compressed, with those that are being compressed
     pub fn waiting(&self) -> usize {
-        self.queue.len() + usize::from(self.working.load(Ordering::Relaxed))
+        self.queue.len() + self.working.load(Ordering::Relaxed)
+    }
+
+    pub fn crew(&self) -> &Crew {
+        &self.crew
+    }
+
+    pub fn urgent_crew(&self) -> &Crew {
+        &self.urgent
     }
 
     /// Compresses a file from the queue.
-    pub fn work_on(&self, ino: u64, go_on: &mut dyn FnMut() -> bool) -> io::Result<Outcome> {
-        self.working.store(true, Ordering::Relaxed);
+    pub fn work_on(&self, ino: u64, go_on: &mut (dyn FnMut() -> bool + Send)) -> io::Result<Outcome> {
+        self.working.fetch_add(1, Ordering::Relaxed);
         let result = self.compress(ino, go_on);
-        self.working.store(false, Ordering::Relaxed);
+        self.working.fetch_sub(1, Ordering::Relaxed);
         self.unpin(ino);
         result
     }
@@ -1231,8 +1248,9 @@ impl Engine {
 
     /// Compresses a file that is not open, if that is worth it.
     ///
-    /// `go_on` is called between pieces and may wait. The file can be used meanwhile.
-    pub fn compress(&self, ino: u64, go_on: &mut dyn FnMut() -> bool) -> io::Result<Outcome> {
+    /// `go_on` is called before each piece and may wait. The file can be used meanwhile.
+    pub fn compress(&self, ino: u64, go_on: &mut (dyn FnMut() -> bool + Send)) -> io::Result<Outcome> {
+        let _place = self.crew.join();
         let node = self.node(ino)?;
         let (src, meta, checked, version) = {
             let mut state = node.state.lock().unwrap();
@@ -1288,14 +1306,14 @@ impl Engine {
         // Fails early if something cannot be kept. The times change again, so once more later.
         copy_metadata(&src, &temp.file)?;
         let mut go_on = || node.version.load(Ordering::Relaxed) == version && go_on();
-        match format::pack(&src, &temp.file, self.options.level, limit, &mut go_on)? {
+        match format::pack(&src, &temp.file, self.options.level, limit, &self.crew, &mut go_on)? {
             Packed::Done(_) => {}
             Packed::TooBig => return not_worth_it(),
             Packed::Stopped => return Ok(Outcome::Changed),
         }
         temp.file.sync_all()?;
         let reader = Reader::open(temp.file.try_clone()?)?.ok_or(io::ErrorKind::InvalidData)?;
-        if !format::same_content(&src, &reader, &mut go_on)? {
+        if !format::same_content(&src, &reader, &self.crew, &mut go_on)? {
             if go_on() {
                 log::error!("a compressed copy was not the same as the file and is thrown away");
             }
@@ -1774,7 +1792,7 @@ mod tests {
     }
 
     fn options() -> Options {
-        Options { level: 3, min_saving: 0.3, delay: Duration::from_secs(5), recheck: false }
+        Options { level: 3, min_saving: 0.3, delay: Duration::from_secs(5), recheck: false, threads: 3 }
     }
 
     fn mount(dir: TempDir) -> Mount {
@@ -2048,7 +2066,7 @@ mod tests {
     }
 
     /// Runs `action` when compressing begins
-    fn once(action: &dyn Fn()) -> impl FnMut() -> bool {
+    fn once(action: &(dyn Fn() + Sync)) -> impl FnMut() -> bool {
         let mut left = Some(());
         move || {
             if left.take().is_some() {
@@ -2571,7 +2589,10 @@ mod tests {
     fn change_while_it_is_checked_is_noticed() {
         let content = looks_better_than_it_is();
         let len = content.len();
-        let m = new();
+        let dir = test_dir();
+        // One thread, so that it is certain which piece comes next
+        let engine = Engine::new(Lower::open(dir.path()).unwrap(), Options { threads: 1, ..options() });
+        let m = Mount { dir, engine };
         let ino = m.put("unchanged", &content);
         let mut calls = 0;
         let count = &mut || {

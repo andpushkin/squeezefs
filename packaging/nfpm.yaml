@@ -16,6 +16,23 @@ contents:
     dst: /usr/bin/squeezefs
     expand: true
     file_info: { mode: 0755 }
+  # `mount` looks for this one when it finds the type squeezefs in /etc/fstab
+  - src: /usr/bin/squeezefs
+    dst: /sbin/mount.squeezefs
+    type: symlink
+    packager: deb
+  - src: /usr/bin/squeezefs
+    dst: /sbin/mount.squeezefs
+    type: symlink
+    packager: rpm
+  - src: /usr/bin/squeezefs
+    dst: /sbin/mount.squeezefs
+    type: symlink
+    packager: apk
+  - src: /usr/bin/squeezefs
+    dst: /usr/bin/mount.squeezefs
+    type: symlink
+    packager: archlinux
   - src: README.md
     dst: /usr/share/doc/squeezefs/README.md
     file_info: { mode: 0644 }

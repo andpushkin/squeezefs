@@ -5,16 +5,18 @@
 //! Header and seek table are skippable frames, so `zstd -d` unpacks the file.
 
 use std::cell::RefCell;
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::fs::File;
 use std::io;
 use std::ops::Range;
 use std::os::unix::fs::FileExt;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 
 use zstd::bulk::{Compressor, Decompressor};
 use zstd::zstd_safe::{CParameter, compress_bound};
+
+use crate::crew::Crew;
 
 /// Bytes of the original file in one zstd frame
 pub const CHUNK: usize = 1 << CHUNK_LOG;
@@ -33,6 +35,10 @@ const FOOTER_LEN: usize = 9;
 const CACHED_CHUNKS: usize = 64;
 /// How many pieces are unpacked before a program asks for them (1 MiB)
 const AHEAD: usize = 8;
+/// How many compressed pieces may wait for one before them (8 MiB at most)
+const MOST_EARLY: usize = 64;
+/// So many pieces must be left for a thread before it is started. It needs time to get ready.
+const SHARE: usize = 4;
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Packed {
@@ -126,6 +132,63 @@ pub fn overwrite(from: &File, to: &File) -> Result<(), NotOverwritten> {
     rest().map_err(|error| NotOverwritten { error, damaged: true })
 }
 
+/// The part of a compressed file that is ready, while several threads work on it
+struct Output {
+    /// Pieces that were finished before one that comes earlier in the file, with their original size
+    early: BTreeMap<usize, (Vec<u8>, usize)>,
+    /// The next piece, and where it goes
+    next: usize,
+    end: u64,
+    table: Vec<u8>,
+    too_big: bool,
+    ended: bool,
+}
+
+impl Output {
+    fn add_frame(&mut self, stored: usize, unpacked: usize) {
+        self.table.extend_from_slice(&(stored as u32).to_le_bytes());
+        self.table.extend_from_slice(&(unpacked as u32).to_le_bytes());
+        self.end += stored as u64;
+    }
+
+    fn tail_len(&self) -> usize {
+        8 + self.table.len() + FOOTER_LEN
+    }
+
+    /// Adds a piece. Returns what can be written now, and where. `None` if it gets too big.
+    fn add(&mut self, index: usize, out: Vec<u8>, unpacked: usize, limit: u64) -> Option<Vec<(u64, Vec<u8>)>> {
+        self.early.insert(index, (out, unpacked));
+        let mut ready = Vec::new();
+        while let Some((out, unpacked)) = self.early.remove(&self.next) {
+            let at = self.end;
+            self.add_frame(out.len(), unpacked);
+            if self.end + self.tail_len() as u64 > limit {
+                self.too_big = true;
+                return None;
+            }
+            self.next += 1;
+            ready.push((at, out));
+        }
+        Some(ready)
+    }
+}
+
+fn compress_piece(plain: &[u8], level: i32) -> io::Result<Vec<u8>> {
+    thread_local! {
+        static ZSTD: RefCell<Option<(i32, Compressor<'static>)>> = const { RefCell::new(None) };
+    }
+    ZSTD.with_borrow_mut(|zstd| {
+        if zstd.as_ref().is_none_or(|(before, _)| *before != level) {
+            let mut new = Compressor::new(level)?;
+            new.set_parameter(CParameter::ChecksumFlag(true))?;
+            *zstd = Some((level, new));
+        }
+        let mut out = Vec::with_capacity(compress_bound(plain.len()));
+        zstd.as_mut().unwrap().1.compress_to_buffer(plain, &mut out)?;
+        Ok(out)
+    })
+}
+
 /// Writes a compressed copy of `src` to the empty file `dst`.
 ///
 /// `go_on` is asked before every piece and may wait.
@@ -134,55 +197,64 @@ pub fn pack(
     dst: &File,
     level: i32,
     limit: u64,
-    go_on: &mut dyn FnMut() -> bool,
+    crew: &Crew,
+    go_on: &mut (dyn FnMut() -> bool + Send),
 ) -> io::Result<Packed> {
     let size = src.metadata()?.len();
-    let mut zstd = Compressor::new(level)?;
-    zstd.set_parameter(CParameter::ChecksumFlag(true))?;
-    let mut plain = vec![0; CHUNK];
-    let mut out: Vec<u8> = Vec::with_capacity(compress_bound(CHUNK));
-
     dst.write_all_at(&header(size), 0)?;
-    let mut end = HEADER_LEN as u64;
-    let mut table = Vec::new();
-    let mut add_frame = |stored: usize, unpacked: usize| {
-        table.extend_from_slice(&(stored as u32).to_le_bytes());
-        table.extend_from_slice(&(unpacked as u32).to_le_bytes());
-        table.len()
-    };
-    let mut table_len = add_frame(HEADER_LEN, 0);
+    let mut output =
+        Output { early: BTreeMap::new(), next: 0, end: 0, table: Vec::new(), too_big: false, ended: false };
+    output.add_frame(HEADER_LEN, 0);
+    let output = Mutex::new(output);
+    let written = Condvar::new();
 
-    let mut read = 0;
-    while read < size {
-        if !go_on() {
-            return Ok(Packed::Stopped);
-        }
-        let n = read_up_to(src, &mut plain, read)?;
-        if n as u64 != (size - read).min(CHUNK as u64) {
+    let piece = |index: usize| {
+        let at = index as u64 * CHUNK as u64;
+        let mut plain = vec![0; (size - at).min(CHUNK as u64) as usize];
+        if read_up_to(src, &mut plain, at)? != plain.len() {
             // The file became shorter
-            return Ok(Packed::Stopped);
+            return Ok(false);
         }
-        out.clear();
-        zstd.compress_to_buffer(&plain[..n], &mut out)?;
-        if end + (out.len() + table_len + 8 + FOOTER_LEN) as u64 > limit {
-            return Ok(Packed::TooBig);
+        let out = compress_piece(&plain, level)?;
+        let Some(ready) = output.lock().unwrap().add(index, out, plain.len(), limit) else { return Ok(false) };
+        written.notify_all();
+        for (at, out) in ready {
+            dst.write_all_at(&out, at)?;
         }
-        dst.write_all_at(&out, end)?;
-        end += out.len() as u64;
-        read += n as u64;
-        table_len = add_frame(out.len(), n);
+        Ok(true)
+    };
+    let work = |index: usize| {
+        let result = piece(index);
+        if !matches!(result, Ok(true)) {
+            output.lock().unwrap().ended = true;
+            written.notify_all();
+        }
+        result
+    };
+    let mut go_on = || {
+        // One slow thread must not make the others fill the memory
+        let full = |output: &mut Output| output.early.len() >= MOST_EARLY && !output.ended;
+        drop(written.wait_while(output.lock().unwrap(), full).unwrap());
+        go_on()
+    };
+    let all = crew.each(size.div_ceil(CHUNK as u64) as usize, SHARE, &mut go_on, &work)?;
+    let output = output.into_inner().unwrap();
+    if output.too_big {
+        return Ok(Packed::TooBig);
+    }
+    if !all {
+        return Ok(Packed::Stopped);
     }
 
-    let mut tail = Vec::with_capacity(table.len() + 8 + FOOTER_LEN);
+    let mut tail = Vec::with_capacity(output.tail_len());
     tail.extend_from_slice(&TABLE_MAGIC.to_le_bytes());
-    tail.extend_from_slice(&((table.len() + FOOTER_LEN) as u32).to_le_bytes());
-    let frames = (table.len() / 8) as u32;
-    tail.append(&mut table);
-    tail.extend_from_slice(&frames.to_le_bytes());
+    tail.extend_from_slice(&((output.table.len() + FOOTER_LEN) as u32).to_le_bytes());
+    tail.extend_from_slice(&output.table);
+    tail.extend_from_slice(&((output.table.len() / 8) as u32).to_le_bytes());
     tail.push(0);
     tail.extend_from_slice(&SEEKABLE_MAGIC.to_le_bytes());
-    dst.write_all_at(&tail, end)?;
-    Ok(Packed::Done(end + tail.len() as u64))
+    dst.write_all_at(&tail, output.end)?;
+    Ok(Packed::Done(output.end + tail.len() as u64))
 }
 
 /// Random access to a compressed file
@@ -389,29 +461,30 @@ impl Drop for Reader {
 }
 
 /// Writes the original content to the empty file `dst`. Pieces of zeros become holes.
-pub fn unpack(reader: &Reader, dst: &File) -> io::Result<()> {
-    for index in 0..reader.chunks() {
+pub fn unpack(reader: &Reader, dst: &File, crew: &Crew) -> io::Result<()> {
+    crew.each(reader.chunks(), SHARE, &mut || true, &|index| {
         let plain = reader.unpack_chunk(index)?;
         if plain.iter().any(|b| *b != 0) {
             dst.write_all_at(&plain, index as u64 * CHUNK as u64)?;
         }
-    }
+        Ok(true)
+    })?;
     dst.set_len(reader.size)
 }
 
 /// Whether the compressed file unpacks to exactly `src`
-pub fn same_content(src: &File, reader: &Reader, go_on: &mut dyn FnMut() -> bool) -> io::Result<bool> {
-    let mut plain = vec![0; CHUNK];
-    for index in 0..reader.chunks() {
-        if !go_on() {
-            return Ok(false);
-        }
+pub fn same_content(
+    src: &File,
+    reader: &Reader,
+    crew: &Crew,
+    go_on: &mut (dyn FnMut() -> bool + Send),
+) -> io::Result<bool> {
+    let same = crew.each(reader.chunks(), SHARE, go_on, &|index| {
+        let mut plain = vec![0; reader.chunk_len(index)];
         let n = read_up_to(src, &mut plain, index as u64 * CHUNK as u64)?;
-        if reader.unpack_chunk(index)? != plain[..n] {
-            return Ok(false);
-        }
-    }
-    Ok(src.metadata()?.len() == reader.size)
+        Ok(reader.unpack_chunk(index)? == plain[..n])
+    })?;
+    Ok(same && src.metadata()?.len() == reader.size)
 }
 
 #[cfg(test)]
@@ -420,6 +493,10 @@ mod tests {
     use rustix::fs::{MemfdFlags, SealFlags, fcntl_add_seals, memfd_create};
     // The cache is shared, tests that depend on what is in it must not disturb each other
     static CACHE_TEST: Mutex<()> = Mutex::new(());
+
+    fn crew() -> Crew {
+        Crew::new(3)
+    }
 
     #[test]
     fn ready_only_if_unpacked_before() {
@@ -498,7 +575,7 @@ mod tests {
 
     fn packed(content: &[u8]) -> File {
         let dst = tempfile::tempfile().unwrap();
-        let got = pack(&file(content), &dst, 3, u64::MAX, &mut || true).unwrap();
+        let got = pack(&file(content), &dst, 3, u64::MAX, &crew(), &mut || true).unwrap();
         assert_eq!(got, Packed::Done(dst.metadata().unwrap().len()));
         dst
     }
@@ -518,9 +595,9 @@ mod tests {
             let reader = Reader::open(packed).unwrap().unwrap();
             assert_eq!(reader.size(), len as u64);
             let plain = tempfile::tempfile().unwrap();
-            unpack(&reader, &plain).unwrap();
+            unpack(&reader, &plain, &crew()).unwrap();
             assert!(contents(&plain) == content, "length {len}");
-            assert!(same_content(&file(&content), &reader, &mut || true).unwrap());
+            assert!(same_content(&file(&content), &reader, &crew(), &mut || true).unwrap());
         }
     }
 
@@ -529,7 +606,7 @@ mod tests {
         let mut content = text(2 * CHUNK);
         let reader = Reader::open(packed(&content)).unwrap().unwrap();
         content[CHUNK + 5] ^= 1;
-        assert!(!same_content(&file(&content), &reader, &mut || true).unwrap());
+        assert!(!same_content(&file(&content), &reader, &crew(), &mut || true).unwrap());
     }
 
     #[test]
@@ -616,7 +693,7 @@ mod tests {
     #[test]
     fn stops_at_limit() {
         let dst = tempfile::tempfile().unwrap();
-        let got = pack(&file(&text(4 * CHUNK)), &dst, 3, 1000, &mut || true).unwrap();
+        let got = pack(&file(&text(4 * CHUNK)), &dst, 3, 1000, &crew(), &mut || true).unwrap();
         assert_eq!(got, Packed::TooBig);
     }
 
@@ -624,7 +701,7 @@ mod tests {
     fn can_be_stopped() {
         let dst = tempfile::tempfile().unwrap();
         let mut left = 2;
-        let got = pack(&file(&text(4 * CHUNK)), &dst, 3, u64::MAX, &mut || {
+        let got = pack(&file(&text(4 * CHUNK)), &dst, 3, u64::MAX, &crew(), &mut || {
             left -= 1;
             left >= 0
         })
@@ -668,7 +745,7 @@ mod tests {
         content[CHUNK..19 * CHUNK].fill(0);
         let reader = Reader::open(packed(&content)).unwrap().unwrap();
         let plain = tempfile::tempfile().unwrap();
-        unpack(&reader, &plain).unwrap();
+        unpack(&reader, &plain, &crew()).unwrap();
         assert!(contents(&plain) == content);
         assert!(plain.metadata().unwrap().blocks() * 512 <= 4 * CHUNK as u64);
     }
@@ -679,7 +756,7 @@ mod tests {
         content[CHUNK..].fill(0);
         let reader = Reader::open(packed(&content)).unwrap().unwrap();
         let plain = tempfile::tempfile().unwrap();
-        unpack(&reader, &plain).unwrap();
+        unpack(&reader, &plain, &crew()).unwrap();
         assert!(contents(&plain) == content);
     }
 }

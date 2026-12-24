@@ -8,8 +8,10 @@ use zstd::zstd_safe::compress_bound;
 
 use crate::format::read_up_to;
 
-/// Files of this size and smaller are left alone
-pub const SMALL: u64 = BLOCK;
+/// Files of this size and smaller are left alone. At most one block could be saved, which is not
+/// worth the work: they are a quarter to a third of all files that could become smaller, but only 0.5 %
+/// (programs) to 5 % (source code) of what can be saved.
+pub const SMALL: u64 = 2 * BLOCK;
 /// What filesystems usually allocate in
 const BLOCK: u64 = 4096;
 

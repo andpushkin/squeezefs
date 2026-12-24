@@ -56,11 +56,13 @@ pub struct Wishes {
     pub write_cache: bool,
     /// Wait for the next request without sleeping, see `pace`
     pub busy_wait: bool,
+    /// Like `ro` and `noatime`
+    pub flags: Vec<MountOption>,
 }
 
 impl Default for Wishes {
     fn default() -> Wishes {
-        Wishes { allow_other: false, write_cache: false, busy_wait: true }
+        Wishes { allow_other: false, write_cache: false, busy_wait: true, flags: Vec::new() }
     }
 }
 
@@ -144,7 +146,7 @@ pub fn mount(
         can_tell_use: OnceLock::new(),
         engine,
     });
-    let config = mount_config(source, wishes.allow_other);
+    let config = mount_config(source, wishes);
     let session = fuser::Session::new(Squeeze(shared.clone()), mountpoint, &config)?;
     let device = Arc::new(session.as_fd().try_clone_to_owned()?);
     // Fewer would take the processor from the program we work for
@@ -160,14 +162,15 @@ pub fn mount(
     Ok(session)
 }
 
-fn mount_config(source: &Path, allow_other: bool) -> Config {
+fn mount_config(source: &Path, wishes: &Wishes) -> Config {
     let mut config = Config::default();
     config.mount_options = vec![
         MountOption::FSName(source.display().to_string()),
         MountOption::Subtype("squeezefs".to_string()),
         MountOption::DefaultPermissions,
     ];
-    config.acl = if allow_other { SessionACL::All } else { SessionACL::Owner };
+    config.mount_options.extend(wishes.flags.iter().cloned());
+    config.acl = if wishes.allow_other { SessionACL::All } else { SessionACL::Owner };
     // The kernel would give requests to several in turn, so that all are half asleep
     config.n_threads = Some(1);
     config

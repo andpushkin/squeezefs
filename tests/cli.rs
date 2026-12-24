@@ -3,7 +3,7 @@
 mod common;
 
 use std::fs::{self, File, OpenOptions};
-use std::io::Write;
+use std::io::{ErrorKind, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{FileExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -249,6 +249,42 @@ fn wrong_use_is_explained() {
     for args in [["--level", "99"], ["--idle-threshold", "101"], ["--min-saving", "100"], ["--delay", "-1"]] {
         assert_eq!(run(&args, &[Path::new("/tmp")]).status.code(), Some(2), "{args:?}");
     }
+}
+
+#[test]
+fn options_as_in_fstab() {
+    let dir = test_dir();
+    fs::write(dir.path().join("file"), "content").unwrap();
+    let options = |path: &Path| {
+        let mounts = fs::read_to_string("/proc/self/mounts").unwrap();
+        let line = mounts.lines().rev().find(|line| line.split(' ').nth(1) == path.to_str()).unwrap();
+        line.split(' ').nth(3).unwrap().split(',').map(str::to_owned).collect::<Vec<_>>()
+    };
+    ok(run(&["-o", "rw,noexec,nofail,x-systemd.automount,level=3,min_saving=20,no_busy_wait"], &[dir.path()]));
+    let mounted = Mounted(dir.path().to_owned());
+    assert!(options(dir.path()).contains(&"noexec".to_owned()));
+    fs::write(dir.path().join("file"), "changed").unwrap();
+    drop(mounted);
+    ok(run(&["-o", "ro", "-o", "noatime"], &[dir.path()]));
+    let _mounted = Mounted(dir.path().to_owned());
+    assert_eq!(fs::read_to_string(dir.path().join("file")).unwrap(), "changed");
+    assert_eq!(fs::write(dir.path().join("file"), "").unwrap_err().kind(), ErrorKind::ReadOnlyFilesystem);
+    for wrong in ["unknown", "level=99", "min_saving", "ro=1"] {
+        assert_eq!(run(&["-o", wrong], &[Path::new("/tmp")]).status.code(), Some(2), "{wrong}");
+    }
+}
+
+#[test]
+fn called_by_mount() {
+    let (dir, bin) = (test_dir(), tempfile::tempdir().unwrap());
+    let helper = bin.path().join("mount.squeezefs");
+    std::os::unix::fs::symlink(program().get_program(), &helper).unwrap();
+    let mount = |args: &[&str]| Command::new(&helper).args([dir.path(), dir.path()]).args(args).output().unwrap();
+    ok(mount(&["-f", "-o", "rw"]));
+    assert!(!is_mounted(dir.path()), "-f only tries");
+    ok(mount(&["-n", "-s", "-o", "rw,nosuid,nodev,level=3", "-t", "squeezefs"]));
+    let _mounted = Mounted(dir.path().to_owned());
+    assert!(is_mounted(dir.path()));
 }
 
 #[test]

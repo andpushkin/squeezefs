@@ -1,10 +1,11 @@
-//! The thread that compresses files while nobody needs the processor.
+//! Compresses files while nobody needs the processor.
 
 use std::io;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use crate::crew;
 use crate::engine::Engine;
 use crate::idle::Gate;
 
@@ -40,31 +41,45 @@ impl Drop for Worker {
 }
 
 fn run(engine: &Engine, idle_threshold: f64) {
+    // Threads that are started here get it as well
     lower_priority();
     let queue = engine.queue();
     let stop = || queue.stopped();
-    let mut gate = Gate::new(idle_threshold);
+    let gate = Mutex::new(Gate::new(engine.crew(), idle_threshold));
+    // While one waits here because others need the processor, all do
+    let go_on = || gate.lock().unwrap().pass(&stop);
+    let work = |ino| {
+        if !go_on() {
+            return engine.unpin(ino);
+        }
+        match engine.work_on(ino, &mut { go_on }) {
+            Ok(outcome) => log::debug!("inode {ino}: {outcome:?}"),
+            // It stays as it was, and is tried again after its next use
+            Err(error) => log::info!("cannot compress inode {ino}: {error}"),
+        }
+    };
+    let help = || {
+        while let Some(ino) = queue.next(Duration::ZERO) {
+            work(ino);
+        }
+    };
     let mut saved = Instant::now();
-    while !stop() {
-        if saved.elapsed() >= SAVE_LISTS {
-            engine.save_lists();
-            saved = Instant::now();
-        }
-        let wait = if engine.has_unsaved_lists() || engine.has_unsure_folders() { SAVE_LISTS } else { LOOK };
-        let Some(ino) = queue.next(wait) else {
-            engine.check_folders(&mut || gate.pass(&stop));
-            continue;
-        };
-        if gate.pass(&stop) {
-            match engine.work_on(ino, &mut || gate.pass(&stop)) {
-                Ok(outcome) => log::debug!("inode {ino}: {outcome:?}"),
-                // It stays as it was, and is tried again after its next use
-                Err(error) => log::info!("cannot compress inode {ino}: {error}"),
+    std::thread::scope(|scope| {
+        while !stop() {
+            if saved.elapsed() >= SAVE_LISTS {
+                engine.save_lists();
+                saved = Instant::now();
             }
-        } else {
-            engine.unpin(ino);
+            let wait = if engine.has_unsaved_lists() || engine.has_unsure_folders() { SAVE_LISTS } else { LOOK };
+            let Some(ino) = queue.next(wait) else {
+                let _place = engine.crew().join();
+                engine.check_folders(&mut { go_on });
+                continue;
+            };
+            let _ = (0..queue.due(crew::processors())).all(|_| engine.crew().hire(scope, help));
+            work(ino);
         }
-    }
+    });
 }
 
 /// Other programs go first. Not `SCHED_IDLE`: this thread shares locks with those that answer

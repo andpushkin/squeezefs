@@ -60,6 +60,12 @@ impl Queue {
         None
     }
 
+    /// How many `next` would return at once. Does not count further than `most`.
+    pub fn due(&self, most: usize) -> usize {
+        let now = Instant::now();
+        self.waiting.lock().unwrap().order.iter().take(most).take_while(|(due, _)| *due <= now).count()
+    }
+
     pub fn len(&self) -> usize {
         self.waiting.lock().unwrap().due.len()
     }
@@ -93,6 +99,7 @@ mod tests {
         assert!(queue.push(2, soon(40)));
         assert_eq!(queue.len(), 2);
         assert_eq!(queue.next(Duration::ZERO), None);
+        assert_eq!(queue.due(5), 0);
         assert_eq!(queue.next(Duration::from_secs(5)), Some(2));
         assert_eq!(queue.next(Duration::from_secs(5)), Some(1));
         assert_eq!(queue.len(), 0);
