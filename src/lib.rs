@@ -1,5 +1,6 @@
 pub mod engine;
 pub mod format;
+pub mod fs;
 pub mod idle;
 pub mod index;
 pub mod lower;

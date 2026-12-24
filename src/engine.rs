@@ -42,6 +42,16 @@ pub struct Owner {
     pub gid: u32,
 }
 
+/// How a file is created
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Creation {
+    pub mode: u32,
+    pub write: bool,
+    /// Fail if it exists
+    pub exclusive: bool,
+    pub truncate: bool,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Outcome {
     Compressed,
@@ -801,23 +811,17 @@ impl Engine {
         Ok(())
     }
 
-    /// Creates a file and opens it for writing.
-    pub fn create(
-        &self,
-        parent: u64,
-        name: &OsStr,
-        mode: u32,
-        exclusive: bool,
-        owner: Owner,
-    ) -> io::Result<(u64, Meta)> {
+    /// Creates a file and opens it.
+    pub fn create(&self, parent: u64, name: &OsStr, how: Creation, owner: Owner) -> io::Result<(u64, Meta)> {
         let made = self.make(parent, name, owner, |path| {
             let flags = OFlags::RDWR | OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC;
-            Ok(Some(rfs::openat(self.lower.root(), path, flags, Mode::from_raw_mode(mode))?.into()))
+            Ok(Some(rfs::openat(self.lower.root(), path, flags, Mode::from_raw_mode(how.mode))?.into()))
         });
         let (meta, file) = match made {
-            Err(error) if !exclusive && is(&error, &[Errno::EXIST]) => {
+            Err(error) if !how.exclusive && is(&error, &[Errno::EXIST]) => {
                 let (ino, meta) = self.lookup(parent, name)?;
-                return match self.open(ino, true, false) {
+                return match self.open(ino, how.write, how.truncate) {
+                    Ok(()) if how.truncate => Ok((ino, self.stat(ino)?)),
                     Ok(()) => Ok((ino, meta)),
                     Err(error) => {
                         self.forget(ino, 1);
@@ -831,7 +835,7 @@ impl Engine {
         let node = self.node(ino)?;
         let mut state = node.state.lock().unwrap();
         state.opens += 1;
-        state.writers += 1;
+        state.writers += u32::from(how.write);
         state.known = None;
         state.backing =
             file.map(|file| Arc::new(Backing { data: Data::Plain(file), read: true, write: true }));
@@ -1161,7 +1165,8 @@ mod tests {
         }
 
         fn put(&self, name: &str, content: &[u8]) -> u64 {
-            let (ino, _) = self.engine.create(ROOT, name.as_ref(), 0o644, true, me()).unwrap();
+            let how = Creation { mode: 0o644, write: true, exclusive: true, truncate: false };
+            let (ino, _) = self.engine.create(ROOT, name.as_ref(), how, me()).unwrap();
             self.engine.write(ino, content, 0).unwrap();
             self.engine.close(ino, true);
             ino
