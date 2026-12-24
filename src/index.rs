@@ -35,6 +35,8 @@ pub struct Checked {
 /// The lists of one folder
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Index {
+    /// Files that are not in `compressed` are plain, there is no need to look at them
+    pub complete: bool,
     pub compressed: BTreeMap<OsString, Compressed>,
     pub checked: BTreeMap<OsString, Checked>,
 }
@@ -52,7 +54,8 @@ impl Index {
             let name = parts.next().filter(|name| !name.is_empty())?;
             Some((numbers, unescape(name)?))
         };
-        let compressed = read_list(lower, folder, COMPRESSED)
+        let text = read_list(lower, folder, COMPRESSED);
+        let compressed: BTreeMap<_, _> = text
             .split(|byte| *byte == b'\n')
             .filter_map(|line| {
                 let (numbers, name) = fields(line, 3)?;
@@ -68,27 +71,52 @@ impl Index {
                 Some((name, Checked { size: numbers[0].parse().ok()?, mtime: parse_time(&numbers[1])? }))
             })
             .collect();
-        Index { compressed, checked }
+        // The number shows whether all of it arrived on the disk
+        let complete = text.ends_with(complete_mark(compressed.len()).as_bytes());
+        Index { complete, compressed, checked }
     }
 
-    pub fn save(&self, lower: &Lower, folder: &Path) -> io::Result<()> {
-        if self.compressed.is_empty() && self.checked.is_empty() {
+    /// Returns whether what is saved now says that it is complete.
+    pub fn save(&self, lower: &Lower, folder: &Path) -> io::Result<bool> {
+        if self.compressed.is_empty() && self.checked.is_empty() && !lower.has_files(folder) {
             lower.remove_lists(folder, &[COMPRESSED, CHECKED]);
-            return Ok(());
+            return Ok(false);
         }
         let mut text = COMPRESSED_TITLE.to_vec();
         for (name, file) in &self.compressed {
             write!(text, "{}\t{}\t{}\t", file.size, file.stored, format_time(file.mtime))?;
             escape(name, &mut text);
         }
+        if self.complete {
+            text.extend_from_slice(complete_mark(self.compressed.len()).as_bytes());
+        }
         write_list(lower, folder, COMPRESSED, &text)?;
+        if self.checked.is_empty() {
+            lower.remove_if_exists(&folder.join(HIDDEN).join(CHECKED))?;
+            return Ok(self.complete);
+        }
         let mut text = CHECKED_TITLE.to_vec();
         for (name, file) in &self.checked {
             write!(text, "{}\t{}\t", file.size, format_time(file.mtime))?;
             escape(name, &mut text);
         }
-        write_list(lower, folder, CHECKED, &text)
+        write_list(lower, folder, CHECKED, &text)?;
+        Ok(self.complete)
     }
+
+    /// Makes sure that nobody takes the saved list for complete, also after a crash.
+    pub fn take_back(lower: &Lower, folder: &Path) -> io::Result<()> {
+        lower.hidden_dir(folder)?;
+        let hidden = folder.join(HIDDEN);
+        lower.remove_if_exists(&hidden.join(COMPRESSED))?;
+        lower.sync_folder(&hidden)?;
+        lower.sync_folder(folder)
+    }
+}
+
+/// The last line of a complete list
+fn complete_mark(files: usize) -> String {
+    format!("# Complete: {files}, all other files are plain\n")
 }
 
 fn read_list(lower: &Lower, folder: &Path, list: &str) -> Vec<u8> {
@@ -144,7 +172,8 @@ fn unescape(text: &[u8]) -> Option<OsString> {
             _ => *byte,
         });
     }
-    Some(OsString::from_vec(name))
+    // Impossible in a name, but common in damaged files
+    (!name.contains(&0) && !name.contains(&b'/')).then(|| OsString::from_vec(name))
 }
 
 #[cfg(test)]
@@ -159,7 +188,7 @@ mod tests {
     }
 
     fn sample() -> Index {
-        let mut index = Index::default();
+        let mut index = Index { complete: true, ..Index::default() };
         index
             .compressed
             .insert("notes.txt".into(), Compressed { size: 1048576, stored: 23144, mtime: (1766552000, 5) });
@@ -176,7 +205,8 @@ mod tests {
         assert_eq!(
             read("compressed"),
             "# Files that squeezefs compressed: size, stored size, modified, name\n\
-             1048576\t23144\t1766552000.000000005\tnotes.txt\n"
+             1048576\t23144\t1766552000.000000005\tnotes.txt\n\
+             # Complete: 1, all other files are plain\n"
         );
         assert_eq!(
             read("checked"),
@@ -226,8 +256,49 @@ mod tests {
         let dir = test_dir();
         let lower = Lower::open(dir.path()).unwrap();
         sample().save(&lower, here()).unwrap();
-        Index::default().save(&lower, here()).unwrap();
+        let empty = Index { complete: true, ..Index::default() };
+        assert!(!empty.save(&lower, here()).unwrap());
         assert!(!dir.path().join(HIDDEN).exists());
-        assert_eq!(Index::load(&lower, here()), Index::default());
+        // Unless there are files that need not be looked at again
+        fs::write(dir.path().join("plain"), "").unwrap();
+        assert!(empty.save(&lower, here()).unwrap());
+        assert_eq!(Index::load(&lower, here()), empty);
+    }
+
+    #[test]
+    fn complete_only_if_that_is_certain() {
+        let dir = test_dir();
+        let lower = Lower::open(dir.path()).unwrap();
+        let is_complete = || Index::load(&lower, here()).complete;
+        assert!(!is_complete(), "lists can be lost");
+        fs::write(dir.path().join("plain"), "").unwrap();
+        assert!(sample().save(&lower, here()).unwrap());
+        assert!(is_complete());
+
+        let path = dir.path().join(HIDDEN).join(COMPRESSED);
+        let text = fs::read_to_string(&path).unwrap();
+        let line = text.lines().nth(1).unwrap();
+        for damaged in [text.replace(line, ""), text.replace("notes", "\0\0\0\t\0"), text[..text.len() - 5].to_string()] {
+            fs::write(&path, &damaged).unwrap();
+            assert!(!is_complete(), "{damaged}");
+        }
+        fs::write(&path, &text).unwrap();
+        assert!(is_complete());
+
+        Index::take_back(&lower, here()).unwrap();
+        assert!(!is_complete());
+        for mut index in [sample(), Index::default()] {
+            index.complete = false;
+            assert!(!index.save(&lower, here()).unwrap());
+            assert_eq!(Index::load(&lower, here()), index);
+        }
+    }
+
+    #[test]
+    fn first_compressed_file_is_announced() {
+        let dir = test_dir();
+        let lower = Lower::open(dir.path()).unwrap();
+        Index::take_back(&lower, here()).unwrap();
+        assert!(!Index::load(&lower, here()).complete);
     }
 }

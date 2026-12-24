@@ -50,8 +50,11 @@ fn run(engine: &Engine, idle_threshold: f64) {
             engine.save_lists();
             saved = Instant::now();
         }
-        let wait = if engine.has_unsaved_lists() { SAVE_LISTS } else { LOOK };
-        let Some(ino) = queue.next(wait) else { continue };
+        let wait = if engine.has_unsaved_lists() || engine.has_unsure_folders() { SAVE_LISTS } else { LOOK };
+        let Some(ino) = queue.next(wait) else {
+            engine.check_folders(&mut || gate.pass(&stop));
+            continue;
+        };
         if gate.pass(&stop) {
             match engine.compress(ino, &mut || gate.pass(&stop)) {
                 Ok(outcome) => log::debug!("inode {ino}: {outcome:?}"),

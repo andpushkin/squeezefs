@@ -291,6 +291,18 @@ impl Lower {
         }
     }
 
+    /// Whether there is anything in the folder that is not a folder
+    pub fn has_files(&self, folder: &Path) -> bool {
+        self.list(folder).is_ok_and(|names| names.iter().any(|(_, kind)| *kind != FileType::Directory))
+    }
+
+    pub fn remove_if_exists(&self, path: &Path) -> io::Result<()> {
+        match fs::unlinkat(&self.root, path, AtFlags::empty()) {
+            Err(Errno::NOENT) => Ok(()),
+            result => Ok(result?),
+        }
+    }
+
     /// Removes the hidden folder and everything in it.
     pub fn remove_hidden(&self, folder: &Path) {
         let hidden = folder.join(HIDDEN);
@@ -301,13 +313,15 @@ impl Lower {
         let _ = self.keep_times(folder, || Ok(fs::unlinkat(&self.root, &hidden, AtFlags::REMOVEDIR)?));
     }
 
-    /// Removes the given lists, and the hidden folder if nothing else is in it.
-    pub fn remove_lists(&self, folder: &Path, lists: &[&str]) {
+    /// Removes the given lists, and the hidden folder if nothing else is in it. Returns whether
+    /// that is gone too.
+    pub fn remove_lists(&self, folder: &Path, lists: &[&str]) -> bool {
         let hidden = folder.join(HIDDEN);
         for list in lists {
             let _ = fs::unlinkat(&self.root, hidden.join(list), AtFlags::empty());
         }
         let _ = self.keep_times(folder, || Ok(fs::unlinkat(&self.root, &hidden, AtFlags::REMOVEDIR)?));
+        self.stat(&hidden).is_err()
     }
 
     /// Before a folder is removed: it counts as empty if only the hidden folder is left.

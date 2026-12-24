@@ -136,7 +136,7 @@ pub fn decompress(path: &Path) -> io::Result<bool> {
     if is_mounted(path) {
         return Err(io::Error::other("is mounted, unmount it first"));
     }
-    let options = Options { level: 1, min_saving: 0.0, delay: Duration::ZERO };
+    let options = Options { level: 1, min_saving: 0.0, delay: Duration::ZERO, recheck: true };
     let engine = Engine::new(Lower::open(path)?, options);
     let (mut done, mut failed) = (0, 0);
     decompress_folder(&engine, ROOT, path, &mut done, &mut failed)?;

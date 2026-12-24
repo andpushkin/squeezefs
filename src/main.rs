@@ -63,6 +63,10 @@ struct Mount {
     /// Sleep between requests, also when they come quickly. Saves a little energy, much slower
     #[arg(long)]
     no_busy_wait: bool,
+    /// Look into every file once instead of relying on the lists. Needed after compressed files
+    /// were moved or restored in SOURCE while it was not mounted
+    #[arg(long)]
+    recheck: bool,
     /// Stay in the foreground
     #[arg(short, long)]
     foreground: bool,
@@ -116,6 +120,7 @@ fn mount(source: &Path, args: &Mount) -> io::Result<()> {
         level: args.level,
         min_saving: f64::from(args.min_saving) / 100.0,
         delay: Duration::from_secs(args.delay),
+        recheck: args.recheck,
     };
     let engine = Arc::new(Engine::new(Lower::open(&source)?, options));
     let wishes = Wishes {
@@ -135,7 +140,7 @@ fn mount(source: &Path, args: &Mount) -> io::Result<()> {
     let worker = Worker::start(engine.clone(), f64::from(args.idle_threshold) / 100.0)?;
     let result = session.run();
     drop(worker);
-    engine.save_lists();
+    engine.save_all_lists();
     result
 }
 

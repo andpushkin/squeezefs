@@ -14,6 +14,7 @@ use std::collections::BTreeSet;
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
 use std::io::{self, IoSliceMut};
+use std::ops::{Deref, DerefMut};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
@@ -27,7 +28,7 @@ use rustix::io::{Errno, ReadWriteFlags};
 use crate::format::{self, HEADER_LEN, Packed, Reader};
 use crate::helpers::Helpers;
 use crate::index::{Checked, Compressed, Index};
-use crate::lower::{Claim, HIDDEN, Lower, Meta, Stamp, Temp, can_be_replaced, copy_metadata, parent};
+use crate::lower::{Claim, Lower, Meta, Stamp, Temp, can_be_replaced, copy_metadata, parent};
 use crate::policy;
 use crate::queue::Queue;
 use crate::tree::{Id, ROOT, Tree};
@@ -39,6 +40,8 @@ pub struct Options {
     pub min_saving: f64,
     /// How long a file must stay closed
     pub delay: Duration,
+    /// Do not rely on the lists being complete
+    pub recheck: bool,
 }
 
 /// Who a new file belongs to
@@ -129,16 +132,65 @@ struct State {
     /// It was written, and nobody looked yet whether it looks like one of ours now
     unchecked: bool,
     /// What we found out, valid until the file changes
-    known: Option<(Stamp, Layout)>,
+    known: Option<Known>,
     /// How often it was unpacked to be changed
     rewrites: u32,
+}
+
+/// The lists of a folder
+struct Lists {
+    index: Index,
+    /// The saved list may say that it is complete
+    promised: bool,
+    /// So many compressed files are about to get a name in the folder, see `Arrival`
+    arriving: u32,
+}
+
+impl Deref for Lists {
+    type Target = Index;
+
+    fn deref(&self) -> &Index {
+        &self.index
+    }
+}
+
+impl DerefMut for Lists {
+    fn deref_mut(&mut self) -> &mut Index {
+        &mut self.index
+    }
+}
+
+/// Exists while a compressed file gets a name in a folder, until it is listed there.
+///
+/// Before that the saved list is taken back if it says that it is complete, otherwise nobody
+/// would recognize the file after a crash.
+struct Arrival {
+    folder: u64,
+    node: Arc<Node>,
+}
+
+impl Drop for Arrival {
+    fn drop(&mut self) {
+        if let Some(lists) = &mut *self.node.lists.lock().unwrap() {
+            lists.arriving = lists.arriving.saturating_sub(1);
+        }
+    }
+}
+
+/// What a file was when we looked
+#[derive(Clone, Copy)]
+struct Known {
+    stamp: Stamp,
+    layout: Layout,
+    /// We looked into the file, and not only at the lists
+    seen: bool,
 }
 
 #[derive(Default)]
 pub struct Node {
     state: Mutex<State>,
     /// Of a folder, once needed
-    lists: Mutex<Option<Index>>,
+    lists: Mutex<Option<Lists>>,
     /// Counts changes, to notice them while compressing
     version: AtomicU64,
 }
@@ -149,6 +201,8 @@ pub struct Engine {
     tree: RwLock<Tree<Node>>,
     /// Folders whose lists must be saved
     unsaved: Mutex<BTreeSet<u64>>,
+    /// Folders whose saved lists may be incomplete
+    unsure: Mutex<BTreeSet<u64>>,
     queue: Queue,
     helpers: Helpers,
     /// The filesystem below cannot say whether data is in memory
@@ -234,6 +288,7 @@ impl Engine {
             options,
             tree: RwLock::new(tree),
             unsaved: Mutex::default(),
+            unsure: Mutex::default(),
             queue: Queue::default(),
             helpers: Helpers::new(16),
             cannot_tell: AtomicBool::new(false),
@@ -264,21 +319,51 @@ impl Engine {
 
     // The lists of a folder
 
-    fn with_lists<T>(&self, tree: &Tree<Node>, folder: u64, f: impl FnOnce(&mut Index) -> T) -> Option<T> {
+    fn with_lists<T>(&self, tree: &Tree<Node>, folder: u64, f: impl FnOnce(&mut Lists) -> T) -> Option<T> {
         let (node, path) = (tree.get(folder)?, tree.path(folder)?);
         let mut lists = node.lists.lock().unwrap();
         let lists = lists.get_or_insert_with(|| {
-            if self.lower.stat(&path.join(HIDDEN)).is_err() {
-                return Index::default();
-            }
             self.lower.clean_hidden(&path);
-            Index::load(&self.lower, &path)
+            let mut index = Index::load(&self.lower, &path);
+            let promised = index.complete;
+            index.complete &= !self.options.recheck;
+            if !index.complete && self.unsure.lock().unwrap().insert(folder) {
+                tree.pin(folder);
+            }
+            Lists { index, promised, arriving: 0 }
         });
         Some(f(lists))
     }
 
+    /// Must be called before a compressed file gets a name in the folder.
+    fn announce(&self, tree: &Tree<Node>, folder: u64) -> io::Result<Arrival> {
+        self.with_lists(tree, folder, |_| ()).ok_or_else(stale)?;
+        let (node, path) = (tree.get(folder).ok_or_else(stale)?, tree.path(folder).ok_or_else(stale)?);
+        {
+            let mut lists = node.lists.lock().unwrap();
+            let lists = lists.as_mut().ok_or_else(stale)?;
+            if lists.promised {
+                may_wait()?;
+                Index::take_back(&self.lower, &path)?;
+                lists.promised = false;
+            }
+            lists.arriving += 1;
+        }
+        // The list has to be written again, even if nothing comes of it
+        if self.unsaved.lock().unwrap().insert(folder) {
+            tree.pin(folder);
+        }
+        Ok(Arrival { folder, node })
+    }
+
+    /// The same for the folder that this file is in now. None if it has no name any more.
+    fn announce_here(&self, ino: u64) -> io::Result<Option<Arrival>> {
+        let tree = self.tree.read().unwrap();
+        tree.name(ino).map(|(folder, _)| self.announce(&tree, folder)).transpose()
+    }
+
     /// Changes the lists, `edit` returns whether it did.
-    fn edit_lists(&self, tree: &Tree<Node>, folder: u64, edit: impl FnOnce(&mut Index) -> bool) {
+    fn edit_lists(&self, tree: &Tree<Node>, folder: u64, edit: impl FnOnce(&mut Lists) -> bool) {
         if self.with_lists(tree, folder, edit) == Some(true) && self.unsaved.lock().unwrap().insert(folder) {
             tree.pin(folder);
         }
@@ -308,10 +393,17 @@ impl Engine {
             // Nothing else may change the folder, because its times are restored
             let mut tree = self.tree.write().unwrap();
             if let (Some(node), Some(path)) = (tree.get(folder), tree.path(folder))
-                && let Some(lists) = &*node.lists.lock().unwrap()
-                && let Err(error) = lists.save(&self.lower, &path)
+                && let Some(lists) = &mut *node.lists.lock().unwrap()
             {
-                log::warn!("cannot save the lists of {}: {error}", path.display());
+                let complete = lists.index.complete;
+                lists.index.complete &= lists.arriving == 0;
+                // Until we know what was written
+                lists.promised = true;
+                match lists.index.save(&self.lower, &path) {
+                    Ok(promised) => lists.promised = promised,
+                    Err(error) => log::warn!("cannot save the lists of {}: {error}", path.display()),
+                }
+                lists.index.complete = complete;
             }
             tree.unpin(folder);
         }
@@ -355,47 +447,172 @@ impl Engine {
         if !meta.is_file() || state.writers > 0 {
             return Ok(Layout::Plain);
         }
-        if let Some((stamp, layout)) = state.known
-            && stamp == meta.stamp()
+        if let Some(known) = state.known
+            && known.stamp == meta.stamp()
         {
-            return Ok(layout);
+            return Ok(known.layout);
         }
+        let mut seen = true;
         let layout = match state.backing.as_deref() {
             Some(Backing { data: Data::Plain(_), .. }) => Layout::Plain,
             Some(Backing { data: Data::Packed(reader), .. }) => Layout::Packed(reader.size()),
-            None => self.detect(ino, meta)?,
+            None => match self.listed(ino, meta) {
+                Some(layout) => {
+                    seen = false;
+                    layout
+                }
+                None => self.look(ino, meta)?,
+            },
         };
-        state.known = Some((meta.stamp(), layout));
+        state.known = Some(Known { stamp: meta.stamp(), layout, seen });
         Ok(layout)
     }
 
-    /// Asks the lists, and the file itself if they do not know this version of it.
-    fn detect(&self, ino: u64, meta: &Meta) -> io::Result<Layout> {
-        let tree = self.tree.read().unwrap();
-        let Some((folder, name)) = tree.name(ino) else { return Ok(Layout::Plain) };
-        let listed = self.with_lists(&tree, folder, |lists| {
-            if let Some(entry) = lists.compressed.get(name)
-                && (entry.stored, entry.mtime) == (meta.size, meta.mtime)
-            {
-                return Some(Layout::Packed(entry.size));
-            }
-            let checked = Checked { size: meta.size, mtime: meta.mtime };
-            (lists.checked.get(name) == Some(&checked)).then_some(Layout::Plain)
-        });
-        if let Some(Some(layout)) = listed {
+    /// Like `layout`, but does not rely on the lists. Somebody may have changed the source while it
+    /// was not mounted, and this must be right before a file is used.
+    fn certain_layout(&self, ino: u64, state: &mut State, meta: &Meta) -> io::Result<Layout> {
+        let layout = self.layout(ino, state, meta)?;
+        if !meta.is_file() || state.writers > 0 || state.known.is_none_or(|known| known.seen) {
             return Ok(layout);
         }
-        if meta.size < HEADER_LEN as u64 {
+        let found = self.look(ino, meta)?;
+        state.known = Some(Known { stamp: meta.stamp(), layout: found, seen: true });
+        if found != layout {
+            log::info!("inode {ino} is not what the lists say, the source was changed from outside");
+            if let Layout::Packed(size) = found {
+                self.list(ino, Some(Compressed { size, stored: meta.size, mtime: meta.mtime }), None);
+            }
+            // The kernel knows a wrong size
+            self.tell(ino);
+        }
+        Ok(found)
+    }
+
+    /// What the lists say about this version of a file, if they know it
+    fn listed(&self, ino: u64, meta: &Meta) -> Option<Layout> {
+        let tree = self.tree.read().unwrap();
+        let Some((folder, name)) = tree.name(ino) else { return Some(Layout::Plain) };
+        self.listed_as(&tree, folder, name, meta)
+    }
+
+    fn listed_as(&self, tree: &Tree<Node>, folder: u64, name: &OsStr, meta: &Meta) -> Option<Layout> {
+        self.with_lists(tree, folder, |lists| match lists.compressed.get(name) {
+            Some(entry) => ((entry.stored, entry.mtime) == (meta.size, meta.mtime)).then_some(Layout::Packed(entry.size)),
+            None => {
+                let checked = Checked { size: meta.size, mtime: meta.mtime };
+                let complete = lists.complete && lists.arriving == 0;
+                (complete || lists.checked.get(name) == Some(&checked)).then_some(Layout::Plain)
+            }
+        })?
+    }
+
+    /// Looks into the file itself.
+    fn look(&self, ino: u64, meta: &Meta) -> io::Result<Layout> {
+        self.by_path(ino, |path| self.look_at(path, meta))
+    }
+
+    fn look_at(&self, path: &Path, meta: &Meta) -> io::Result<Layout> {
+        if !meta.is_file() || meta.size < HEADER_LEN as u64 {
             return Ok(Layout::Plain);
         }
-        drop(tree);
-        let size = self.by_path(ino, |path| {
-            format::logical_size(&self.lower.open_file(path, OFlags::RDONLY | OFlags::NONBLOCK)?)
-        });
-        match size {
+        let file = self.lower.open_file(path, OFlags::RDONLY | OFlags::NONBLOCK);
+        match file.and_then(|file| format::logical_size(&file)) {
             // We never leave a compressed file that we cannot read
             Err(error) if is(&error, &[Errno::ACCESS, Errno::PERM]) => Ok(Layout::Plain),
             size => Ok(size?.map_or(Layout::Plain, Layout::Packed)),
+        }
+    }
+
+    /// What the list of compressed files must say about a file
+    fn entry_for(
+        &self,
+        tree: &Tree<Node>,
+        folder: u64,
+        name: &OsStr,
+        path: &Path,
+        meta: &Meta,
+    ) -> io::Result<Option<Compressed>> {
+        let layout = match self.listed_as(tree, folder, &tree.known_name(folder, name), meta) {
+            _ if !meta.is_file() => Layout::Plain,
+            Some(layout) => layout,
+            None => self.look_at(path, meta)?,
+        };
+        Ok(match layout {
+            Layout::Packed(size) => Some(Compressed { size, stored: meta.size, mtime: meta.mtime }),
+            Layout::Plain => None,
+        })
+    }
+
+    /// Before unmounting: saves also what was not worth the time until now.
+    pub fn save_all_lists(&self) {
+        const TIME: Duration = Duration::from_secs(1);
+        self.save_lists();
+        let start = Instant::now();
+        let unsure = std::mem::take(&mut *self.unsure.lock().unwrap());
+        for folder in unsure {
+            if start.elapsed() < TIME {
+                // Looks into no files, only takes the folders where that is not needed
+                let _ = self.check_folder(folder, &mut || false);
+                self.save_lists();
+            }
+            self.unpin(folder);
+        }
+    }
+
+    pub fn has_unsure_folders(&self) -> bool {
+        !self.unsure.lock().unwrap().is_empty()
+    }
+
+    /// Looks into all files of the folders whose lists may be incomplete, because of a crash or
+    /// because an older version made them. Goes on later if `go_on` says no.
+    pub fn check_folders(&self, go_on: &mut dyn FnMut() -> bool) {
+        loop {
+            let Some(folder) = self.unsure.lock().unwrap().first().copied() else { return };
+            match self.check_folder(folder, go_on) {
+                Ok(false) => return,
+                Ok(true) => {}
+                // It stays as it is until the next start
+                Err(error) => log::info!("cannot check a folder: {error}"),
+            }
+            self.unsure.lock().unwrap().remove(&folder);
+            self.unpin(folder);
+        }
+    }
+
+    fn check_folder(&self, folder: u64, go_on: &mut dyn FnMut() -> bool) -> io::Result<bool> {
+        let known = self.with_lists(&self.tree.read().unwrap(), folder, |lists| lists.complete) == Some(true);
+        let names = if known { Vec::new() } else { self.by_path(folder, |path| self.lower.list(path))? };
+        for (name, kind) in names {
+            if !go_on() {
+                return Ok(false);
+            }
+            if !matches!(kind, FileType::RegularFile | FileType::Unknown) {
+                continue;
+            }
+            // No file is replaced or renamed meanwhile
+            let tree = self.tree.read().unwrap();
+            let path = tree.path(folder).ok_or_else(stale)?.join(&name);
+            let entry = match self.lower.stat(&path) {
+                Ok(meta) => self.entry_for(&tree, folder, &name, &path, &meta)?,
+                Err(error) if is(&error, &[Errno::NOENT]) => continue,
+                Err(error) => return Err(error),
+            };
+            if entry.is_some() {
+                self.edit_lists(&tree, folder, |lists| set_entry(lists, &name, (entry, None)));
+            }
+        }
+        // What came into the folder meanwhile was listed then
+        let tree = self.tree.read().unwrap();
+        self.edit_lists(&tree, folder, |lists| {
+            lists.complete = true;
+            !lists.promised
+        });
+        Ok(true)
+    }
+
+    fn tell(&self, ino: u64) {
+        if let Some(tell) = self.swapped.get() {
+            tell(ino);
         }
     }
 
@@ -436,8 +653,24 @@ impl Engine {
     /// Puts the temporary file in the place of the file, unless that changed.
     ///
     /// With `unused`, the open file, only if nobody else uses it, otherwise fails with `EAGAIN`.
-    fn swap(&self, ino: u64, temp: &mut Temp, expected: Stamp, unused: Option<&File>) -> io::Result<()> {
-        let tree = self.tree.write().unwrap();
+    /// The arrival of a compressed file must be kept until it is listed.
+    fn swap(
+        &self,
+        ino: u64,
+        temp: &mut Temp,
+        expected: Stamp,
+        unused: Option<&File>,
+        packed: bool,
+    ) -> io::Result<Option<Arrival>> {
+        let (tree, arrival) = loop {
+            let arrival = if packed { self.announce_here(ino)? } else { None };
+            let tree = self.tree.write().unwrap();
+            // It may have been moved to another folder meanwhile
+            let folder = tree.name(ino).map(|(folder, _)| folder);
+            if !packed || folder == arrival.as_ref().map(|arrival| arrival.folder) {
+                break (tree, arrival);
+            }
+        };
         let path = tree.path(ino).ok_or(Errno::NOENT)?;
         let meta = self.lower.stat(&path)?;
         if meta.nlink > 1 {
@@ -448,18 +681,25 @@ impl Engine {
         if meta.stamp() != expected {
             return Err(stale());
         }
-        let result = self.lower.swap_in(temp, &path);
+        self.lower.swap_in(temp, &path)?;
         drop(claim);
-        result
+        Ok(arrival)
     }
 
     /// Gives the file the content of the temporary file, whatever it takes.
-    fn install(&self, ino: u64, mut temp: Temp, old: &File, meta: &Meta) -> io::Result<File> {
+    fn install(
+        &self,
+        ino: u64,
+        mut temp: Temp,
+        old: &File,
+        meta: &Meta,
+        packed: bool,
+    ) -> io::Result<File> {
         let swapped = copy_metadata(old, &temp.file)
             .and_then(|()| temp.file.sync_all())
-            .and_then(|()| self.swap(ino, &mut temp, meta.stamp(), None));
+            .and_then(|()| self.swap(ino, &mut temp, meta.stamp(), None, packed));
         match swapped {
-            Ok(()) => {
+            Ok(_) => {
                 // A program may sync the file and rely on it being there after a crash
                 let tree = self.tree.read().unwrap();
                 let path = tree.path(ino).unwrap_or_default();
@@ -496,7 +736,9 @@ impl Engine {
     /// Unpacks the file if it is compressed. With `empty` its content is not needed any more.
     fn make_plain(&self, ino: u64, node: &Node, state: &mut State, empty: bool) -> io::Result<()> {
         let meta = self.below(ino, state)?;
-        if self.layout(ino, state, &meta)? == Layout::Plain {
+        // If it becomes empty it does not matter what it was
+        let layout = if empty { self.layout(ino, state, &meta)? } else { self.certain_layout(ino, state, &meta)? };
+        if layout == Layout::Plain {
             return Ok(());
         }
         may_wait()?;
@@ -508,7 +750,7 @@ impl Engine {
         if !empty {
             format::unpack(reader, &temp.file)?;
         }
-        let file = self.install(ino, temp, reader.file(), &meta)?;
+        let file = self.install(ino, temp, reader.file(), &meta, false)?;
         state.backing = Some(Arc::new(Backing { data: Data::Plain(file), read: true, write: true }));
         state.known = None;
         state.rewrites += 1;
@@ -529,7 +771,8 @@ impl Engine {
         let meta = Meta::of(&file)?;
         let temp = self.temp(ino)?;
         format::pack(&file, &temp.file, 1, u64::MAX, &mut || true)?;
-        let packed = self.install(ino, temp, &file, &meta)?;
+        let _arrival = self.announce_here(ino)?;
+        let packed = self.install(ino, temp, &file, &meta, true)?;
         state.backing = Reader::open(packed)?.map(|reader| Arc::new(Backing::packed(reader)));
         state.known = None;
         self.list_compressed(ino, state)
@@ -588,20 +831,15 @@ impl Engine {
             }
         } else {
             let meta = self.below(ino, state)?;
-            let packed = match self.layout(ino, state, &meta)? {
+            let packed = match self.certain_layout(ino, state, &meta)? {
                 Layout::Packed(_) => Reader::open(self.open_below(ino, old, OFlags::RDONLY)?)?,
                 Layout::Plain => None,
             };
+            let layout = packed.as_ref().map_or(Layout::Plain, |reader| Layout::Packed(reader.size()));
+            state.known = Some(Known { stamp: meta.stamp(), layout, seen: true });
             match packed {
-                Some(reader) => {
-                    state.known = Some((meta.stamp(), Layout::Packed(reader.size())));
-                    Backing::packed(reader)
-                }
-                None => {
-                    state.known = Some((meta.stamp(), Layout::Plain));
-                    let file = self.open_below(ino, old, OFlags::RDONLY)?;
-                    Backing { data: Data::Plain(file), read: true, write: false }
-                }
+                Some(reader) => Backing::packed(reader),
+                None => Backing::plain(self.open_below(ino, old, OFlags::RDONLY)?),
             }
         };
         state.backing = Some(Arc::new(backing));
@@ -924,7 +1162,7 @@ impl Engine {
             if !meta.is_file()
                 || meta.size <= policy::SMALL
                 || meta.nlink != 1
-                || self.layout(ino, &mut state, &meta)? != Layout::Plain
+                || self.certain_layout(ino, &mut state, &meta)? != Layout::Plain
             {
                 return Ok(Outcome::Skipped);
             }
@@ -986,21 +1224,23 @@ impl Engine {
         // It may have been opened for reading meanwhile. Nobody else may use the file below, and
         // that means also not we ourselves a second time.
         let is_open = state.backing.take().is_some();
-        if let Err(error) = self.swap(ino, &mut temp, meta.stamp(), Some(&src)) {
-            state.backing = is_open.then(|| Arc::new(Backing::plain(src)));
-            return match error {
-                error if error.kind() == io::ErrorKind::WouldBlock => Ok(self.later(ino, &mut state)),
-                error if is(&error, &[Errno::STALE, Errno::NOENT, Errno::MLINK]) => Ok(Outcome::Changed),
-                error => Err(error),
-            };
-        }
+        let arrival = match self.swap(ino, &mut temp, meta.stamp(), Some(&src), true) {
+            Ok(arrival) => arrival,
+            Err(error) => {
+                state.backing = is_open.then(|| Arc::new(Backing::plain(src)));
+                return match error {
+                    error if error.kind() == io::ErrorKind::WouldBlock => Ok(self.later(ino, &mut state)),
+                    error if is(&error, &[Errno::STALE, Errno::NOENT, Errno::MLINK]) => Ok(Outcome::Changed),
+                    error => Err(error),
+                };
+            }
+        };
         state.known = None;
         state.backing = is_open.then(|| Arc::new(Backing::packed(reader)));
         self.list_compressed(ino, &mut state)?;
+        drop(arrival);
         drop(state);
-        if let Some(tell) = self.swapped.get() {
-            tell(ino);
-        }
+        self.tell(ino);
         Ok(Outcome::Compressed)
     }
 
@@ -1169,7 +1409,14 @@ impl Engine {
             rfs::mkdirat(self.lower.root(), path, Mode::from_raw_mode(mode))?;
             Ok(None)
         })?;
-        self.add_new(parent, name, meta)
+        let (ino, node) = self.add(parent, name, meta)?;
+        // Nothing is in it, so we know everything. That is saved when there is time.
+        *node.lists.lock().unwrap() =
+            Some(Lists { index: Index { complete: true, ..Index::default() }, promised: false, arriving: 0 });
+        if self.unsure.lock().unwrap().insert(ino) {
+            self.tree.read().unwrap().pin(ino);
+        }
+        Ok((ino, meta))
     }
 
     pub fn make_symlink(&self, parent: u64, name: &OsStr, target: &Path, owner: Owner) -> io::Result<(u64, Meta)> {
@@ -1253,6 +1500,14 @@ impl Engine {
                 self.clear_folder(&tree, new_parent, new_name, &to)?;
             }
         }
+        let packed = self.entry_for(&tree, parent, name, &from, &source)?;
+        let _arrival = packed.map(|_| self.announce(&tree, new_parent)).transpose()?;
+        let exchange = flags.contains(RenameFlags::EXCHANGE);
+        let packed_back = match self.lower.stat(&to) {
+            Ok(target) if exchange => self.entry_for(&tree, new_parent, new_name, &to, &target)?,
+            _ => None,
+        };
+        let _arrival_back = packed_back.map(|_| self.announce(&tree, parent)).transpose()?;
         if flags.is_empty() {
             rfs::renameat(self.lower.root(), &from, self.lower.root(), &to)?;
         } else {
@@ -1263,9 +1518,9 @@ impl Engine {
         let new = tree.known_name(new_parent, new_name);
         let moved = self.take_entry(&tree, parent, &old);
         let other = self.take_entry(&tree, new_parent, &new);
-        self.edit_lists(&tree, new_parent, |lists| set_entry(lists, new_name, moved));
-        if flags.contains(RenameFlags::EXCHANGE) {
-            self.edit_lists(&tree, parent, |lists| set_entry(lists, name, other));
+        self.edit_lists(&tree, new_parent, |lists| set_entry(lists, new_name, (packed, moved.1)));
+        if exchange {
+            self.edit_lists(&tree, parent, |lists| set_entry(lists, name, (packed_back, other.1)));
             tree.exchange(parent, name, new_parent, new_name);
         } else {
             tree.rename(parent, name, new_parent, new_name);
@@ -1346,7 +1601,7 @@ impl Engine {
         // The content is the same, so the lists stay right
         if checked || layout != Layout::Plain {
             let after = self.below(ino, &state)?;
-            state.known = Some((after.stamp(), layout));
+            state.known = Some(Known { stamp: after.stamp(), layout, seen: false });
             match layout {
                 Layout::Packed(_) => self.list_compressed(ino, &mut state)?,
                 Layout::Plain => self.list(ino, None, Some(Checked { size: after.size, mtime: after.mtime })),
@@ -1426,7 +1681,7 @@ mod tests {
     }
 
     fn options() -> Options {
-        Options { level: 3, min_saving: 0.1, delay: Duration::from_secs(5) }
+        Options { level: 3, min_saving: 0.1, delay: Duration::from_secs(5), recheck: false }
     }
 
     fn mount(dir: TempDir) -> Mount {
@@ -1530,6 +1785,17 @@ mod tests {
             let text = fs::read_to_string(path).unwrap_or_default();
             let lines = text.lines().filter(|line| !line.starts_with('#'));
             lines.map(|line| line.rsplit('\t').next().unwrap().to_string()).collect()
+        }
+
+        /// What the worker does when there is time
+        fn settle(&self) {
+            self.engine.check_folders(&mut || true);
+            self.engine.save_lists();
+        }
+
+        /// Whether the saved list of a folder says that it is complete
+        fn is_complete(&self, folder: &str) -> bool {
+            Index::load(&self.engine.lower, Path::new(folder)).complete
         }
 
         fn supports_permissions(&self) -> bool {
@@ -2202,7 +2468,7 @@ mod tests {
         m.engine.rename(ROOT, "x".as_ref(), sub, "y".as_ref(), RenameFlags::empty()).unwrap();
         assert_eq!(m.list("compressed"), Vec::<String>::new());
         let text = fs::read_to_string(m.dir.path().join("sub/.squzefs/compressed")).unwrap();
-        assert!(text.ends_with("\ty\n"), "{text}");
+        assert!(text.contains("\ty\n"), "{text}");
     }
 
     #[test]
@@ -2239,13 +2505,132 @@ mod tests {
 
     #[test]
     fn crash_before_lists_are_saved() {
+        let mut m = new();
+        let content = text(500_000);
+        // Without and with lists from before
+        for name in ["file", "second"] {
+            m.put_compressed(name, &content);
+            m = m.after_crash();
+            let ino = m.find(name);
+            assert_eq!(m.engine.stat(ino).unwrap().size, 500_000, "{name}");
+            assert!(m.get(ino) == content);
+            m.settle();
+            assert!(m.is_complete("."));
+        }
+    }
+
+    #[test]
+    fn crash_after_renaming_compressed_files() {
+        let mut m = new();
+        let content = text(500_000);
+        m.put_compressed("a", &content);
+        let (folder, _) = m.engine.make_dir(ROOT, "folder".as_ref(), 0o755, me()).unwrap();
+        m.put("x", b"plain");
+        m.engine.rename(ROOT, "x".as_ref(), folder, "x".as_ref(), RenameFlags::empty()).unwrap();
+        m.settle();
+        assert!(m.is_complete(".") && m.is_complete("folder"));
+        let sizes = |m: &Mount, folder, names: &[(&str, u64)]| {
+            for (name, size) in names {
+                let (_, meta) = m.engine.lookup(folder, name.as_ref()).unwrap();
+                assert_eq!(meta.size, *size, "{name}");
+            }
+        };
+        let rename = |m: &Mount, from, name: &str, to, new: &str, flags| {
+            m.engine.rename(from, name.as_ref(), to, new.as_ref(), flags).unwrap();
+        };
+
+        rename(&m, ROOT, "a", ROOT, "b", RenameFlags::empty());
+        assert!(!m.is_complete("."));
+        m = m.after_crash();
+        sizes(&m, ROOT, &[("b", 500_000)]);
+        m.settle();
+
+        let folder = m.find("folder");
+        rename(&m, ROOT, "b", folder, "c", RenameFlags::empty());
+        assert!(!m.is_complete("folder"));
+        m = m.after_crash();
+        let folder = m.find("folder");
+        sizes(&m, folder, &[("c", 500_000)]);
+        m.put("plain", &random(5000));
+        m.settle();
+        assert!(m.is_complete("folder"));
+
+        rename(&m, ROOT, "plain", folder, "c", RenameFlags::EXCHANGE);
+        assert!(!m.is_complete("."));
+        assert!(m.is_complete("folder"), "a plain file changes nothing");
+        m = m.after_crash();
+        let folder = m.find("folder");
+        sizes(&m, ROOT, &[("plain", 500_000)]);
+        sizes(&m, folder, &[("c", 5000)]);
+    }
+
+    #[test]
+    fn plain_files_are_not_read_to_list_them() {
         let m = new();
         let content = text(500_000);
-        m.put_compressed("file", &content);
-        let m = m.after_crash();
-        let ino = m.find("file");
-        assert_eq!(m.engine.stat(ino).unwrap().size, 500_000);
+        let packed = m.put_compressed("packed", &content);
+        m.put("plain", &content);
+        let stored = m.engine.stored_size(packed).unwrap().unwrap();
+        // Whoever looks into the file would find a compressed one. Only that shows who did.
+        let raw = m.raw("packed");
+        m.settle();
+        let m = m.again();
+        fs::write(m.dir.path().join("plain"), &raw).unwrap();
+        fs::write(m.dir.path().join("other"), &raw).unwrap();
+        let size = |m: &Mount, name: &str| m.engine.lookup(ROOT, name.as_ref()).unwrap().1.size;
+        assert_eq!((size(&m, "plain"), size(&m, "packed")), (stored, 500_000));
+
+        // But nobody gets to use it like that
+        let told = Arc::new(AtomicU64::new(0));
+        let tell = told.clone();
+        m.engine.when_swapped(move |ino| tell.store(ino, Ordering::Relaxed));
+        let ino = m.find("plain");
         assert!(m.get(ino) == content);
+        assert_eq!(told.load(Ordering::Relaxed), ino, "the kernel must ask for the size again");
+        assert_eq!(size(&m, "plain"), 500_000);
+        let ino = m.find("other");
+        assert_eq!(m.compress(ino), Outcome::Skipped, "is compressed already");
+        m.engine.open(ino, true, false).unwrap();
+        m.engine.write(ino, b"HELLO", 0).unwrap();
+        m.engine.close(ino, true).unwrap();
+        assert_eq!(size(&m, "other"), 500_000);
+        assert_eq!(m.raw("other").len(), 500_000);
+    }
+
+    #[test]
+    fn recheck_finds_what_was_changed_outside() {
+        let m = new();
+        let content = text(500_000);
+        m.put_compressed("packed", &content);
+        let raw = m.raw("packed");
+        m.settle();
+        let Mount { dir, engine } = m.again();
+        drop(engine);
+        fs::write(dir.path().join("restored"), &raw).unwrap();
+        let engine = Engine::new(Lower::open(dir.path()).unwrap(), Options { recheck: true, ..options() });
+        let m = Mount { dir, engine };
+        let size = |m: &Mount| m.engine.lookup(ROOT, "restored".as_ref()).unwrap().1.size;
+        assert_eq!(size(&m), 500_000);
+        m.settle();
+        assert_eq!(size(&m.again()), 500_000, "listed now");
+    }
+
+    #[test]
+    fn lists_are_not_complete_while_a_file_arrives() {
+        let m = new();
+        let ino = m.put("file", &text(500_000));
+        m.settle();
+        assert!(m.is_complete("."));
+        let arrival = m.engine.announce_here(ino).unwrap();
+        assert!(!m.is_complete("."));
+        m.engine.save_lists();
+        assert!(!m.is_complete("."), "saved in the middle of it");
+        drop(arrival);
+        m.compress(ino);
+        m.engine.save_lists();
+        assert!(m.is_complete("."));
+        assert!(waits(quickly(|| m.engine.rename(ROOT, "file".as_ref(), ROOT, "new".as_ref(), RenameFlags::empty()))));
+        assert!(m.dir.path().join("file").exists());
     }
 
     #[test]

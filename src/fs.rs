@@ -427,7 +427,7 @@ impl Filesystem for Squeeze {
 
     fn destroy(&self) {
         self.0.engine.helpers().finish();
-        self.0.engine.save_lists();
+        self.0.engine.save_all_lists();
     }
 
     fn lookup(&self, _req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEntry) {
