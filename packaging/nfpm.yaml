@@ -1,0 +1,33 @@
+# For nfpm, see build.sh
+name: squeezefs
+arch: ${ARCH}
+platform: linux
+version: ${VERSION}
+section: utils
+maintainer: Andrei Pushkin <andpushkin@users.noreply.github.com>
+description: |
+  Filesystem layer that compresses closed files
+  Mounts over any directory and compresses the files in it with zstd after they
+  were closed, while the processor is idle. Programs see normal files.
+homepage: https://andpushkin.github.io/squeezefs/
+license: MIT
+contents:
+  - src: ${PROGRAM}
+    dst: /usr/bin/squeezefs
+    expand: true
+    file_info: { mode: 0755 }
+  - src: README.md
+    dst: /usr/share/doc/squeezefs/README.md
+    file_info: { mode: 0644 }
+  - src: LICENSE
+    dst: /usr/share/doc/squeezefs/copyright
+    file_info: { mode: 0644 }
+overrides:
+  deb:
+    depends: [fuse3, libc6 (>= 2.28), libgcc-s1]
+  rpm:
+    depends: [fuse3, glibc >= 2.28, libgcc]
+  archlinux:
+    depends: [fuse3, glibc, gcc-libs]
+  apk:
+    depends: [fuse3]

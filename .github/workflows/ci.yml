@@ -1,0 +1,114 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref_type != 'tag' }}
+
+env:
+  CARGO_TERM_COLOR: always
+  NFPM: 2.49.2
+
+jobs:
+  test:
+    name: Test (${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { arch: x86-64, os: ubuntu-24.04 }
+          - { arch: arm64, os: ubuntu-24.04-arm }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup toolchain install stable --profile minimal --component clippy --no-self-update
+      - uses: Swatinem/rust-cache@v2
+      - run: sudo apt-get update && sudo apt-get install -y fuse3 zstd
+      - run: cargo clippy --all-targets --locked -- -D warnings
+      - run: cargo test --locked
+
+  filesystems:
+    name: Filesystems (${{ matrix.arch }}, ${{ matrix.mode }})
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [x86-64, arm64]
+        mode: [user, root, capability, write cache]
+        include:
+          - { arch: x86-64, os: ubuntu-24.04 }
+          - { arch: arm64, os: ubuntu-24.04-arm }
+          - { mode: root, settings: AS_ROOT=1 }
+          - { mode: capability, settings: WITH_CAPABILITY=1 }
+          - { mode: write cache, settings: SQUEEZEFS_TEST_WRITE_CACHE=1 }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup toolchain install stable --profile minimal --no-self-update
+      - uses: Swatinem/rust-cache@v2
+      - run: >
+          sudo apt-get update && sudo apt-get install -y
+          fuse3 zstd btrfs-progs xfsprogs f2fs-tools dosfstools exfatprogs
+      - run: ${{ matrix.settings }} tests/any-fs.sh
+
+  packages:
+    name: Packages (${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { arch: x86-64, os: ubuntu-24.04, nfpm: x86_64 }
+          - { arch: arm64, os: ubuntu-24.04-arm, nfpm: arm64 }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup toolchain install stable --profile minimal --no-self-update
+      - name: Install nfpm
+        run: |
+          file=nfpm_${NFPM}_Linux_${{ matrix.nfpm }}.tar.gz
+          base=https://github.com/goreleaser/nfpm/releases/download/v$NFPM
+          cd "$RUNNER_TEMP"
+          curl -fsSLO "$base/$file" -O "$base/checksums.txt"
+          sha256sum --ignore-missing --strict -c checksums.txt
+          mkdir -p nfpm && tar xzf "$file" -C nfpm nfpm
+          echo "$PWD/nfpm" >>"$GITHUB_PATH"
+      - run: packaging/build.sh
+      - name: Install and use the packages on several distributions
+        run: packaging/test.sh
+      - uses: actions/upload-artifact@v7
+        with:
+          name: packages-${{ matrix.arch }}
+          path: dist/*
+          if-no-files-found: error
+
+  release:
+    name: Release
+    if: github.ref_type == 'tag'
+    needs: [test, filesystems, packages]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+      - name: The tag must be the version in Cargo.toml
+        run: test "$GITHUB_REF_NAME" = "v$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
+      - uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
+      - run: cd dist && sha256sum -- * >SHA256SUMS && cat SHA256SUMS
+      - run: gh release create "$GITHUB_REF_NAME" dist/* --generate-notes --verify-tag
+        env:
+          GH_TOKEN: ${{ github.token }}

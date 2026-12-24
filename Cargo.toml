@@ -4,6 +4,9 @@ version = "0.1.0"
 edition = "2024"
 license = "MIT"
 description = "FUSE layer over any directory that compresses closed files while the CPU is idle"
+repository = "https://github.com/andpushkin/squeezefs"
+homepage = "https://andpushkin.github.io/squeezefs/"
+rust-version = "1.88"
 
 [dependencies]
 clap = { version = "4", features = ["derive"] }

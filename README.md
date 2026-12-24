@@ -1,5 +1,8 @@
 # squeezefs
 
+[![CI](https://github.com/andpushkin/squeezefs/actions/workflows/ci.yml/badge.svg)](https://github.com/andpushkin/squeezefs/actions/workflows/ci.yml)
+[Website](https://andpushkin.github.io/squeezefs/)
+
 A compressing layer for any Linux filesystem. It mounts over a directory and
 compresses the files in it with zstd, one by one, after they were closed and
 while the processor is idle. Files that would not become smaller are left alone.
@@ -7,13 +10,28 @@ while the processor is idle. Files that would not become smaller are left alone.
 It is a FUSE filesystem in Rust. Programs see normal files; the filesystem below
 only needs to store files and folders.
 
+## Install
+
+Each [release](https://github.com/andpushkin/squeezefs/releases) has packages for
+x86-64 and arm64:
+
+| | |
+|---|---|
+| Debian 11, Ubuntu 22.04 and later | `sudo apt install ./squeezefs_*.deb` |
+| Fedora, RHEL 8 and later | `sudo dnf install ./squeezefs-*.rpm` |
+| Arch Linux | `sudo pacman -U squeezefs-*.pkg.tar.zst` |
+| Alpine | `sudo apk add --allow-untrusted ./squeezefs_*.apk` |
+| Any other | one program without libraries in the `.tar.gz`, needs `fuse3` |
+
+Or from the source, with `fuse3` from your distribution:
+
+```sh
+cargo install --git https://github.com/andpushkin/squeezefs
+```
+
 ## Use
 
 ```sh
-sudo apt install fuse3            # for fusermount3
-cargo build --release
-install -Dt ~/.local/bin target/release/squeezefs
-
 squeezefs ~/data                  # mounts over the directory itself
 squeezefs ~/data ~/view           # or shows it somewhere else
 squeezefs status ~/data           # how much is saved
@@ -45,7 +63,7 @@ The kernel can read and write plain files itself, without asking squeezefs for
 each piece. It allows that only to root, or to a program with this capability:
 
 ```sh
-sudo setcap cap_sys_admin+p ~/.local/bin/squeezefs    # again after each update
+sudo setcap cap_sys_admin+p "$(command -v squeezefs)"    # again after each update
 ```
 
 squeezefs uses the capability for that one system call and nothing else. Without
@@ -128,6 +146,8 @@ cargo test                        # in a temporary directory
 tests/any-fs.sh                   # on real filesystems in image files, uses sudo to mount
 WITH_CAPABILITY=1 tests/any-fs.sh # the same while the kernel uses plain files itself
 SQUEEZEFS_STRESS_SECONDS=600 cargo test --test stress
+packaging/build.sh                # all packages for this processor, uses docker
+packaging/test.sh                 # installs and uses them on several distributions
 ```
 
 The tests pass on ext4, btrfs, vfat, tmpfs and overlay. `any-fs.sh` also knows

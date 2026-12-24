@@ -1,0 +1,150 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width">
+<title>squeezefs</title>
+<meta name="description" content="A filesystem layer for Linux that compresses files with zstd after they were closed, while the processor is idle.">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath fill='%23a9a9a3' d='M0 0h16v16H0z'/%3E%3Cpath fill='%23ffe600' d='M0 0h5.2v16H0z'/%3E%3C/svg%3E">
+<style>
+@font-face{font-family:"Hanken Grotesk";src:url(hanken-grotesk.woff2) format("woff2");font-weight:400 700;font-display:swap}
+:root{color-scheme:light dark;--bg:light-dark(#fff,#1a1a19);--ink:light-dark(#141413,#f2f2ee);--soft:light-dark(#5a5a55,#b4b4ac);--slab:light-dark(#d8d8d4,#3a3a37);--pale:light-dark(#f0f0ed,#252523);--line:light-dark(#c4c4be,#4a4a46)}
+*{box-sizing:border-box;min-width:0}
+html{scroll-behavior:smooth}
+body{margin:0;background:var(--bg);color:var(--ink);font:17px/1.55 "Hanken Grotesk",system-ui,sans-serif;overflow-x:clip}
+.band{padding:clamp(40px,6vw,80px) max(5vw,20px)}
+.band>*{max-width:1160px;margin-inline:auto}
+.pale{background:var(--pale)}
+nav{display:flex;flex-wrap:wrap;gap:4px 28px;align-items:center;padding:14px max(5vw,20px)}
+nav b{margin-right:auto;font-size:19px}
+nav a{padding:10px 0}
+a{color:inherit;text-underline-offset:3px}
+a:focus-visible{outline:3px solid var(--ink);outline-offset:3px}
+h1,h2,h3{font-weight:600;line-height:1.1;text-wrap:balance;margin:0}
+h1{font-size:clamp(34px,5vw,52px);max-width:17ch}
+h2{font-size:clamp(26px,3.2vw,36px);margin-bottom:28px}
+h3{font-size:20px;margin-bottom:8px}
+p{margin:0;max-width:66ch}
+.hero{padding-top:clamp(20px,3vw,44px)}
+.top{display:grid;grid-template-columns:minmax(0,1.15fr) minmax(0,1fr);gap:24px 56px;align-items:end}
+figure{margin:clamp(28px,4vw,52px) auto 0}
+.scale{display:flex;height:clamp(230px,30vw,340px);background:var(--slab)}
+.scale div{padding:clamp(12px,1.8vw,24px);display:flex;flex-direction:column;justify-content:space-between}
+.scale strong{display:block;font-size:clamp(26px,5vw,60px);font-weight:600;line-height:1;white-space:nowrap}
+.stored{width:32.3%;background:#ffe600;color:#141413}
+.free{flex:1;align-items:flex-end;text-align:right}
+figcaption{color:var(--soft);font-size:15px;margin-top:12px}
+.three{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:28px 48px}
+.two{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:28px 64px}
+.three p,.two p{color:var(--soft)}
+pre{margin:0 auto;padding:22px 24px;background:var(--slab);overflow-x:auto;font:15px/1.75 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
+pre i{font-style:normal;color:light-dark(#4a4a45,#c0c0b8)}
+code{font:.9em ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;overflow-wrap:anywhere}
+.one{white-space:nowrap}
+table{width:100%;border-collapse:collapse;font-variant-numeric:tabular-nums}
+th,td{text-align:left;padding:12px 20px 12px 0;border-top:1px solid var(--line);vertical-align:top}
+thead th{border:0;color:var(--soft);font-weight:400}
+tbody th{font-weight:500}
+.speed td,.speed th+th{text-align:right;white-space:nowrap}
+.speed td:last-child,.speed th:last-child{padding-right:0}
+.after{margin-top:24px}
+footer{padding:28px max(5vw,20px);display:flex;flex-wrap:wrap;gap:6px 28px;color:var(--soft)}
+@media(max-width:760px){.top,.three,.two{grid-template-columns:minmax(0,1fr)}.packages thead{display:none}.packages tr{display:block;padding:12px 0;border-top:1px solid var(--line)}.packages th,.packages td{display:block;border:0;padding:2px 0}.scale span{font-size:14px;line-height:1.3}}
+@media(prefers-reduced-motion:reduce){html{scroll-behavior:auto}}
+</style>
+</head>
+<body>
+<nav>
+  <b>squeezefs</b>
+  <a href="#install">Install</a>
+  <a href="#speed">Speed</a>
+  <a href="https://github.com/andpushkin/squeezefs">GitHub</a>
+</nav>
+
+<main>
+<section class="band hero">
+  <div class="top">
+    <h1>Compresses your files after you close them</h1>
+    <p>A filesystem layer for Linux. Mount it over any directory: programs keep seeing normal files, and squeezefs compresses them with zstd, one by one, while the processor has nothing else to do.</p>
+  </div>
+  <figure>
+    <div class="scale">
+      <div class="stored"><span>stored in</span><strong>128 MB</strong></div>
+      <div class="free"><span>of all this</span><strong>397 MB</strong></div>
+    </div>
+    <figcaption>Drawn to scale: the whole box is 2861 programs and C headers, the yellow part is what they take on the disk.</figcaption>
+  </figure>
+</section>
+
+<section class="band pale">
+  <h2>One command to start, one to go back</h2>
+<pre tabindex="0"><code>squeezefs ~/data                <i># mount over the directory itself</i>
+squeezefs status ~/data         <i># how much is saved</i>
+squeezefs compress ~/data       <i># do not wait, compress now</i>
+fusermount3 -u ~/data           <i># unmount</i>
+squeezefs decompress ~/data     <i># unmounted: back to plain files, for good</i></code></pre>
+  <p class="after">Files that are already in the directory keep working. They are compressed after their next use, or all at once with <code>compress</code>.</p>
+</section>
+
+<section class="band">
+  <h2>What happens to a file</h2>
+  <div class="three">
+    <div><h3>You write it</h3><p>The data goes straight into a plain file. Nothing is compressed while a program waits.</p></div>
+    <div><h3>It rests</h3><p>Once it was closed for 5 seconds and the processor is idle, samples show whether compressing is worth it. Photos, video and archives are left alone.</p></div>
+    <div><h3>It is swapped</h3><p>A compressed copy is made, read back, compared, and put in place with one rename. Reading then unpacks only the 128 KiB pieces that are needed.</p></div>
+  </div>
+</section>
+
+<section class="band pale" id="install">
+  <h2>Install</h2>
+  <p>With Rust, from the source. squeezefs also needs <code>fuse3</code> from your distribution.</p>
+<pre class="after" tabindex="0"><code>cargo install --git https://github.com/andpushkin/squeezefs</code></pre>
+  <p class="after">Each <a href="https://github.com/andpushkin/squeezefs/releases">release</a> comes with packages for x86-64 and arm64:</p>
+  <table class="packages after">
+    <thead><tr><th>Distribution</th><th>After downloading</th></tr></thead>
+    <tbody>
+      <tr><th>Debian 11, Ubuntu 22.04 and later</th><td><code>sudo apt install ./squeezefs_*.deb</code></td></tr>
+      <tr><th>Fedora, RHEL 8 and later</th><td><code>sudo dnf install ./squeezefs-*.rpm</code></td></tr>
+      <tr><th>Arch Linux</th><td><code>sudo pacman -U squeezefs-*.pkg.tar.zst</code></td></tr>
+      <tr><th>Alpine</th><td><code>sudo apk add --allow-untrusted ./squeezefs_*.apk</code></td></tr>
+      <tr><th>Any other</th><td>The <code>.tar.gz</code> has one program that needs no libraries</td></tr>
+    </tbody>
+  </table>
+</section>
+
+<section class="band" id="speed">
+  <h2>What it costs in speed</h2>
+  <table class="speed">
+    <thead><tr><th></th><th>squeezefs</th><th>without</th></tr></thead>
+    <tbody>
+      <tr><th>Write a large file</th><td>370 MB/s</td><td>1700 MB/s</td></tr>
+      <tr><th>Copy many files in</th><td>190 MB/s</td><td>830 MB/s</td></tr>
+      <tr><th>Read all, compressed</th><td>280 MB/s</td><td></td></tr>
+      <tr><th>Read all, not compressed</th><td>540 MB/s</td><td>4600 MB/s</td></tr>
+      <tr><th>Read again, not compressed</th><td>1300 MB/s</td><td>4600 MB/s</td></tr>
+      <tr><th>Compress all 397 MB</th><td>3 s</td><td></td></tr>
+    </tbody>
+  </table>
+  <p class="after">Measured on a phone with a Snapdragon 865 and files in memory, where the difference looks largest. Each request goes through another process; <a href="https://github.com/andpushkin/squeezefs#faster">one setting</a> lets the kernel use plain files directly.</p>
+  <p class="after">Not worth it on a filesystem that already compresses, such as btrfs with <code>compress=zstd</code>.</p>
+</section>
+
+<section class="band pale">
+  <h2>Your files stay yours</h2>
+  <div class="two">
+    <div><h3>No lock-in</h3><p>A compressed file is a normal zstd file. Without squeezefs, <code class="one">zstd -dc &lt; file</code> unpacks it.</p></div>
+    <div><h3>Made for power cuts</h3><p>A file is there as it was before or after a swap, never a mix. The <a href="https://github.com/andpushkin/squeezefs#safety">README</a> names the one exception.</p></div>
+    <div><h3>Damage is reported</h3><p>Every piece has a checksum. A damaged one gives an error, never wrong data.</p></div>
+    <div><h3>One rule</h3><p>Do not change the source directory from outside while it is mounted. When it is mounted over itself, nobody can by accident.</p></div>
+  </div>
+</section>
+</main>
+
+<footer>
+  <span>MIT license</span>
+  <a href="https://github.com/andpushkin/squeezefs">Source</a>
+  <a href="https://github.com/andpushkin/squeezefs/tree/main/docs/superpowers/specs">Design</a>
+  <a href="https://github.com/andpushkin/squeezefs/issues">Report a problem</a>
+</footer>
+</body>
+</html>
