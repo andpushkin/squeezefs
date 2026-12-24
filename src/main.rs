@@ -8,7 +8,7 @@ use clap::{Args, Parser, Subcommand};
 use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
 use rustix::stdio::{dup2_stderr, dup2_stdin, dup2_stdout};
 use squeezefs::engine::{Engine, Options};
-use squeezefs::fs::{Squeeze, mount_config};
+use squeezefs::fs::{Wishes, mount as mount_engine};
 use squeezefs::lower::Lower;
 use squeezefs::worker::Worker;
 use squeezefs::{logging, tools};
@@ -56,6 +56,13 @@ struct Mount {
     /// Let other users in too. Needs root, or `user_allow_other` in /etc/fuse.conf
     #[arg(long)]
     allow_other: bool,
+    /// Write into memory first. Fast without any rights, but programs learn of a full disk
+    /// only if they look at the result of closing the file, and many do not
+    #[arg(long)]
+    write_cache: bool,
+    /// Sleep between requests, also when they come quickly. Saves a little energy, much slower
+    #[arg(long)]
+    no_busy_wait: bool,
     /// Stay in the foreground
     #[arg(short, long)]
     foreground: bool,
@@ -111,10 +118,14 @@ fn mount(source: &Path, args: &Mount) -> io::Result<()> {
         delay: Duration::from_secs(args.delay),
     };
     let engine = Arc::new(Engine::new(Lower::open(&source)?, options));
-    let config = mount_config(&source, args.allow_other);
+    let wishes = Wishes {
+        allow_other: args.allow_other,
+        write_cache: args.write_cache,
+        busy_wait: !args.no_busy_wait,
+    };
     // One that comes right after mounting must unmount too
     let signals = hold_signals();
-    let mut session = fuser::Session::new(Squeeze::new(engine.clone()), &mountpoint, &config)?;
+    let mut session = mount_engine(engine.clone(), &source, &mountpoint, &wishes)?;
 
     if !args.foreground {
         // From here on the mount answers, so the command can return

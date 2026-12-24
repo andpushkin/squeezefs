@@ -1,28 +1,38 @@
 //! Answers the requests of the kernel.
+//!
+//! One thread takes them. It does everything that is quick itself, see `Shared::answer`, and
+//! gives the rest to helpers, so that nobody has to wait for the work of somebody else.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::io;
+use std::os::fd::{AsFd, OwnedFd};
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant, SystemTime};
 
 use fuser::{
-    Config, Errno, FallocateFlags, FileAttr, FileHandle, FileType, Filesystem, FopenFlags, Generation, INodeNo,
-    InitFlags, IoctlFlags, KernelConfig, LockOwner, Mode, MountOption, OpenAccMode, OpenFlags, RenameFlags,
-    ReplyAttr, ReplyCreate, ReplyData, ReplyDirectory, ReplyEmpty, ReplyEntry, ReplyIoctl, ReplyLseek, ReplyOpen,
-    ReplyStatfs, ReplyWrite, ReplyXattr, Request, SecurityContext, SessionACL, SetAttr, TimeOrNow, Whence,
-    WriteFlags, XattrFlags,
+    Config, CopyFileRangeFlags, Errno, FallocateFlags, FileAttr, FileHandle, FileType, Filesystem, FopenFlags,
+    Generation, INodeNo, InitFlags, IoctlFlags, KernelConfig, LockOwner, Mode, MountOption, OpenAccMode, OpenFlags,
+    RenameFlags, ReplyAttr, ReplyCopyFileRange, ReplyCreate, ReplyData, ReplyDirectory, ReplyDirectoryPlus,
+    ReplyEmpty, ReplyEntry, ReplyIoctl, ReplyLseek, ReplyOpen, ReplyStatfs, ReplyWrite, ReplyXattr, Request,
+    SecurityContext, SessionACL, SetAttr, TimeOrNow, Whence, WriteFlags, XattrFlags,
 };
 use rustix::fs as rfs;
 
-use crate::engine::{Creation, Engine, Entry, Outcome, Owner};
+use crate::direct::{self, DirectFile};
+use crate::engine::{Creation, Direct, Engine, Entry, Opened, Outcome, Owner, quickly};
+use crate::helpers::Slow;
 use crate::lower::{Meta, Time};
+use crate::pace::Pace;
 
-/// How long the kernel may remember names and metadata
-const TTL: Duration = Duration::from_secs(1);
+/// How long the kernel may remember names and metadata. Only we change them, and the kernel
+/// knows about nearly all of that. This is for what somebody else did against the advice.
+const TTL: Duration = Duration::from_secs(60);
+/// Where several names mean the same, the kernel does not know that a change of one is one of all.
+const TTL_IGNORING_CASE: Duration = Duration::from_secs(1);
 
 /// All handles of a file are the same to us, see `engine`.
 const FILE: FileHandle = FileHandle(0);
@@ -38,19 +48,107 @@ pub const QUEUE: &str = "user.squeezefs.queue";
 pub const COMPRESS: &str = "user.squeezefs.compress";
 const OURS: &str = "user.squeezefs.";
 
-pub struct Squeeze {
-    engine: Arc<Engine>,
-    folders: Mutex<HashMap<u64, Vec<Entry>>>,
-    next_folder: AtomicU64,
+pub struct Wishes {
+    /// Let other users in
+    pub allow_other: bool,
+    /// Programs write into memory only, the data follows later
+    pub write_cache: bool,
+    /// Wait for the next request without sleeping, see `pace`
+    pub busy_wait: bool,
 }
 
-impl Squeeze {
-    pub fn new(engine: Arc<Engine>) -> Squeeze {
-        Squeeze { engine, folders: Mutex::default(), next_folder: AtomicU64::new(1) }
+impl Default for Wishes {
+    fn default() -> Wishes {
+        Wishes { allow_other: false, write_cache: false, busy_wait: true }
     }
 }
 
-pub fn mount_config(source: &Path, allow_other: bool) -> Config {
+/// The kinds of work that differ in how long they take
+#[derive(Clone, Copy)]
+enum Kind {
+    Metadata,
+    Read,
+    Write,
+    /// Never done by the thread that takes the requests
+    Long,
+}
+
+impl Kind {
+    /// It had to wait for something if it takes longer.
+    fn expected(self, bytes: usize) -> Duration {
+        match self {
+            Kind::Metadata => Duration::from_micros(300),
+            _ => Duration::from_micros(500) + Duration::from_nanos(12) * bytes as u32,
+        }
+    }
+}
+
+/// The connection to the kernel, once it is there
+struct Link {
+    device: Arc<OwnedFd>,
+    notifier: fuser::Notifier,
+}
+
+struct Shared {
+    engine: Arc<Engine>,
+    link: OnceLock<Link>,
+    pace: Pace,
+    slow: [Slow; 3],
+    /// What programs that read a folder saw at the beginning
+    folders: Mutex<HashMap<u64, Arc<Vec<Entry>>>>,
+    next_folder: AtomicU64,
+    /// Whether the kernel may use plain files itself
+    direct: AtomicBool,
+    write_cache: bool,
+    ttl: Duration,
+    /// The kernel can remember that a name does not exist
+    remember_missing: bool,
+    /// Closing a file below can fail
+    flush: bool,
+    root: bool,
+}
+
+pub struct Squeeze(Arc<Shared>);
+
+/// Mounts and gets ready to answer. Starts no threads.
+pub fn mount(
+    engine: Arc<Engine>,
+    source: &Path,
+    mountpoint: &Path,
+    wishes: &Wishes,
+) -> io::Result<fuser::Session<Squeeze>> {
+    let ignores_case = engine.lower().case_insensitive();
+    let shared = Arc::new(Shared {
+        link: OnceLock::new(),
+        pace: Pace::default(),
+        slow: Default::default(),
+        folders: Mutex::default(),
+        next_folder: AtomicU64::new(1),
+        direct: AtomicBool::new(direct::is_allowed()),
+        write_cache: wishes.write_cache,
+        ttl: if ignores_case { TTL_IGNORING_CASE } else { TTL },
+        remember_missing: !ignores_case,
+        flush: engine.lower().closing_can_fail(),
+        root: rustix::process::geteuid().is_root(),
+        engine,
+    });
+    let config = mount_config(source, wishes.allow_other);
+    let session = fuser::Session::new(Squeeze(shared.clone()), mountpoint, &config)?;
+    let device = Arc::new(session.as_fd().try_clone_to_owned()?);
+    // Fewer would take the processor from the program we work for
+    if wishes.busy_wait && std::thread::available_parallelism().is_ok_and(|n| n.get() >= 4) {
+        shared.pace.start(device.try_clone()?)?;
+    }
+    let notifier = session.notifier();
+    let _ = shared.link.set(Link { device, notifier: notifier.clone() });
+    shared.engine.when_swapped(move |ino| {
+        // Only the metadata, the content is the same. Fails if the kernel does not know the file.
+        let _ = notifier.inval_inode(INodeNo(ino), -1, 0);
+    });
+    Ok(session)
+}
+
+fn mount_config(source: &Path, allow_other: bool) -> Config {
     let mut config = Config::default();
     config.mount_options = vec![
         MountOption::FSName(source.display().to_string()),
@@ -58,10 +156,8 @@ pub fn mount_config(source: &Path, allow_other: bool) -> Config {
         MountOption::DefaultPermissions,
     ];
     config.acl = if allow_other { SessionACL::All } else { SessionACL::Owner };
-    let processors = std::thread::available_parallelism().map_or(1, |n| n.get());
-    // More than one, because some requests take long
-    config.n_threads = Some(processors.clamp(4, 16));
-    config.clone_fd = true;
+    // The kernel would give requests to several in turn, so that all are half asleep
+    config.n_threads = Some(1);
     config
 }
 
@@ -146,14 +242,6 @@ fn answer(reply: ReplyEmpty, result: io::Result<()>) {
     }
 }
 
-fn answer_entry(reply: ReplyEntry, result: io::Result<(u64, Meta)>) {
-    match result {
-        // Numbers are never used again, so the generation is always the same
-        Ok((ino, meta)) => reply.entry(&TTL, &attr(ino, &meta), Generation(0)),
-        Err(error) => reply.error(code(error)),
-    }
-}
-
 fn answer_xattr(reply: ReplyXattr, size: u32, result: io::Result<Vec<u8>>) {
     match result {
         Ok(value) if size == 0 => reply.size(value.len() as u32),
@@ -163,32 +251,181 @@ fn answer_xattr(reply: ReplyXattr, size: u32, result: io::Result<Vec<u8>>) {
     }
 }
 
+impl Shared {
+    /// Does some work and answers a request with the result.
+    ///
+    /// If that can take long, helpers do it: work that says so when it is called through `quickly`,
+    /// long work, and work of a kind that was slow a short while ago. `work` may be called twice.
+    fn answer<T>(
+        self: &Arc<Self>,
+        kind: Kind,
+        bytes: usize,
+        work: impl Fn(&Engine) -> io::Result<T> + Send + 'static,
+        reply: impl FnOnce(io::Result<T>) + Send + 'static,
+    ) {
+        self.pace.arrived();
+        let slow = self.slow.get(kind as usize);
+        if let Some(slow) = slow
+            && !slow.is_slow()
+        {
+            let start = Instant::now();
+            let result = quickly(|| work(&self.engine));
+            if !would_wait(&result) {
+                slow.took(start.elapsed(), kind.expected(bytes));
+                reply(result);
+                return self.pace.answered(bytes);
+            }
+        }
+        let shared = self.clone();
+        self.engine.helpers().run(move || {
+            let start = Instant::now();
+            let result = work(&shared.engine);
+            if let Some(slow) = shared.slow.get(kind as usize) {
+                slow.took(start.elapsed(), kind.expected(bytes));
+            }
+            reply(result);
+            shared.pace.answered(bytes);
+        });
+        self.pace.answered(bytes);
+    }
+
+    fn direct(&self, file: &std::fs::File) -> Option<Direct> {
+        if !self.direct.load(Ordering::Relaxed) {
+            return None;
+        }
+        // The kernel does not tell us when such a file is written. The filesystem below takes the
+        // rights of a program away then, but not if we are root. So not if others can write to it.
+        if self.root && Meta::of(file).ok()?.mode & 0o6022 != 0 {
+            return None;
+        }
+        match DirectFile::new(&self.link.get()?.device, file) {
+            Ok(file) => Some(Arc::new(file)),
+            Err(error) => {
+                log::info!("the kernel cannot use the files itself: {error}");
+                self.direct.store(false, Ordering::Relaxed);
+                None
+            }
+        }
+    }
+
+    fn open_flags(&self, opened: &Opened) -> FopenFlags {
+        let mut flags = FopenFlags::empty();
+        if opened.direct.is_none() {
+            // The kernel still drops its copy if size or time are not as before
+            flags |= FopenFlags::FOPEN_KEEP_CACHE;
+        }
+        if self.write_cache && !opened.readable {
+            // The kernel would read what is around the data that a program writes
+            flags |= FopenFlags::FOPEN_DIRECT_IO;
+        }
+        if !self.flush {
+            flags |= FopenFlags::FOPEN_NOFLUSH;
+        }
+        flags
+    }
+
+    fn reply_entry(&self, reply: ReplyEntry, result: io::Result<(u64, Meta)>) {
+        match result {
+            // Numbers are never used again, so the generation is always the same
+            Ok((ino, meta)) => reply.entry(&self.ttl, &attr(ino, &meta), Generation(0)),
+            Err(error) => reply.error(code(error)),
+        }
+    }
+
+    fn reply_attr(&self, reply: ReplyAttr, ino: u64, result: io::Result<Meta>) {
+        match result {
+            Ok(meta) => reply.attr(&self.ttl, &attr(ino, &meta)),
+            Err(error) => reply.error(code(error)),
+        }
+    }
+
+    /// What a folder contained when the program began to read it
+    fn folder(&self, engine: &Engine, ino: u64, handle: u64, from_start: bool) -> io::Result<Arc<Vec<Entry>>> {
+        // From the start means that the program wants to see changes
+        if !from_start && let Some(entries) = self.folders.lock().unwrap().get(&handle) {
+            return Ok(entries.clone());
+        }
+        let entries = Arc::new(engine.entries(ino)?);
+        self.folders.lock().unwrap().insert(handle, entries.clone());
+        Ok(entries)
+    }
+}
+
+/// The entry at a place in a folder. The first two are `.` and `..`.
+fn place(entries: &[Entry], at: u64) -> Option<&Entry> {
+    entries.get(usize::try_from(at).ok()?.checked_sub(2)?)
+}
+
+fn would_wait<T>(result: &io::Result<T>) -> bool {
+    result.as_ref().is_err_and(|error| error.kind() == io::ErrorKind::WouldBlock)
+}
+
+fn is_missing<T>(result: &io::Result<T>) -> bool {
+    result.as_ref().is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
+}
+
+fn direct_id(direct: &Direct) -> u32 {
+    direct.downcast_ref::<DirectFile>().expect("only we make these").id()
+}
+
+fn by_root(req: &Request) -> bool {
+    req.uid() == Some(0)
+}
+
 impl Filesystem for Squeeze {
     fn init(&mut self, _req: &Request, config: &mut KernelConfig) -> io::Result<()> {
-        for wish in [InitFlags::FUSE_ATOMIC_O_TRUNC, InitFlags::FUSE_PARALLEL_DIROPS] {
-            // Works without them too
-            let _ = config.add_capabilities(wish);
+        // Works without them too
+        let mut wish = |capability| config.add_capabilities(capability).is_ok();
+        wish(InitFlags::FUSE_ATOMIC_O_TRUNC);
+        wish(InitFlags::FUSE_PARALLEL_DIROPS);
+        wish(InitFlags::FUSE_CACHE_SYMLINKS);
+        // The kernel need not ask before each write whether there are rights to take away
+        wish(InitFlags::FUSE_HANDLE_KILLPRIV_V2);
+        if wish(InitFlags::FUSE_DO_READDIRPLUS) {
+            wish(InitFlags::FUSE_READDIRPLUS_AUTO);
+        }
+        // The kernel can do only one of these
+        let direct = self.0.direct.load(Ordering::Relaxed) && wish(InitFlags::FUSE_PASSTHROUGH);
+        if !direct && self.0.write_cache {
+            wish(InitFlags::FUSE_WRITEBACK_CACHE);
+        }
+        self.0.direct.store(direct, Ordering::Relaxed);
+        if direct {
+            // Over a filesystem that is itself a layer we are the second one
+            let _ = config.set_max_stack_depth(if self.0.engine.lower().is_layer() { 2 } else { 1 });
         }
         Ok(())
     }
 
     fn destroy(&self) {
-        self.engine.save_lists();
+        self.0.engine.helpers().finish();
+        self.0.engine.save_lists();
     }
 
     fn lookup(&self, _req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEntry) {
-        answer_entry(reply, self.engine.lookup(parent.0, name));
+        let (shared, name) = (self.0.clone(), name.to_owned());
+        self.0.answer(
+            Kind::Metadata,
+            0,
+            move |engine| engine.lookup(parent.0, &name),
+            move |result| {
+                if shared.remember_missing && is_missing(&result) {
+                    let nothing = Meta::nothing();
+                    return reply.entry(&shared.ttl, &attr(0, &nothing), Generation(0));
+                }
+                shared.reply_entry(reply, result);
+            },
+        );
     }
 
     fn forget(&self, _req: &Request, ino: INodeNo, lookups: u64) {
-        self.engine.forget(ino.0, lookups);
+        self.0.engine.forget(ino.0, lookups);
     }
 
     fn getattr(&self, _req: &Request, ino: INodeNo, _fh: Option<FileHandle>, reply: ReplyAttr) {
-        match self.engine.stat(ino.0) {
-            Ok(meta) => reply.attr(&TTL, &attr(ino.0, &meta)),
-            Err(error) => reply.error(code(error)),
-        }
+        let shared = self.0.clone();
+        let reply = move |result| shared.reply_attr(reply, ino.0, result);
+        self.0.answer(Kind::Metadata, 0, move |engine| engine.stat(ino.0), reply);
     }
 
     fn setattr(
@@ -197,40 +434,47 @@ impl Filesystem for Squeeze {
         ino: INodeNo,
         changes: SetAttr,
         _fh: Option<FileHandle>,
-        _kill_suid_gid: bool,
+        kill_suid_gid: bool,
         reply: ReplyAttr,
     ) {
-        let change = || {
+        let drop_rights = kill_suid_gid && self.0.root;
+        let change = move |engine: &Engine| {
             if let Some(size) = changes.size {
-                self.engine.truncate(ino.0, size)?;
+                engine.truncate(ino.0, size)?;
+                if drop_rights {
+                    engine.drop_rights(ino.0)?;
+                }
             }
             if changes.uid.is_some() || changes.gid.is_some() {
-                self.engine.set_owner(ino.0, changes.uid, changes.gid)?;
+                engine.set_owner(ino.0, changes.uid, changes.gid)?;
             }
             // After the owner, because changing that clears some bits
             if let Some(mode) = changes.mode {
-                self.engine.set_mode(ino.0, mode.bits().into())?;
+                engine.set_mode(ino.0, mode.bits().into())?;
             }
             if changes.atime.is_some() || changes.mtime.is_some() {
                 let times = rfs::Timestamps {
                     last_access: timespec(changes.atime),
                     last_modification: timespec(changes.mtime),
                 };
-                self.engine.set_times(ino.0, &times)?;
+                engine.set_times(ino.0, &times)?;
             }
-            self.engine.stat(ino.0)
+            engine.stat(ino.0)
         };
-        match change() {
-            Ok(meta) => reply.attr(&TTL, &attr(ino.0, &meta)),
-            Err(error) => reply.error(code(error)),
-        }
+        let shared = self.0.clone();
+        self.0.answer(Kind::Metadata, 0, change, move |result| shared.reply_attr(reply, ino.0, result));
     }
 
     fn readlink(&self, _req: &Request, ino: INodeNo, reply: ReplyData) {
-        match self.engine.read_link(ino.0) {
-            Ok(target) => reply.data(&target),
-            Err(error) => reply.error(code(error)),
-        }
+        self.0.answer(
+            Kind::Metadata,
+            0,
+            move |engine| engine.read_link(ino.0),
+            move |result| match result {
+                Ok(target) => reply.data(&target),
+                Err(error) => reply.error(code(error)),
+            },
+        );
     }
 
     fn mknod(
@@ -253,8 +497,13 @@ impl Filesystem for Squeeze {
             FileType::BlockDevice => rfs::FileType::BlockDevice,
             _ => rfs::FileType::RegularFile,
         };
-        let mode = mode.bits().into();
-        answer_entry(reply, self.engine.make_node(parent.0, name, kind, mode, rdev.into(), owner(by)));
+        let (shared, name, mode) = (self.0.clone(), name.to_owned(), mode.bits().into());
+        self.0.answer(
+            Kind::Metadata,
+            0,
+            move |engine| engine.make_node(parent.0, &name, kind, mode, rdev.into(), owner(by)),
+            move |result| shared.reply_entry(reply, result),
+        );
     }
 
     fn mkdir(
@@ -268,15 +517,25 @@ impl Filesystem for Squeeze {
         _security_contexts: &[SecurityContext<'_>],
         reply: ReplyEntry,
     ) {
-        answer_entry(reply, self.engine.make_dir(parent.0, name, mode.bits().into(), owner(by)));
+        let (shared, name, mode) = (self.0.clone(), name.to_owned(), mode.bits().into());
+        self.0.answer(
+            Kind::Metadata,
+            0,
+            move |engine| engine.make_dir(parent.0, &name, mode, owner(by)),
+            move |result| shared.reply_entry(reply, result),
+        );
     }
 
     fn unlink(&self, _req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEmpty) {
-        answer(reply, self.engine.unlink(parent.0, name));
+        let name = name.to_owned();
+        let work = move |engine: &Engine| engine.unlink(parent.0, &name);
+        self.0.answer(Kind::Metadata, 0, work, move |result| answer(reply, result));
     }
 
     fn rmdir(&self, _req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEmpty) {
-        answer(reply, self.engine.remove_dir(parent.0, name));
+        let name = name.to_owned();
+        let work = move |engine: &Engine| engine.remove_dir(parent.0, &name);
+        self.0.answer(Kind::Metadata, 0, work, move |result| answer(reply, result));
     }
 
     fn symlink(
@@ -289,7 +548,13 @@ impl Filesystem for Squeeze {
         _security_contexts: &[SecurityContext<'_>],
         reply: ReplyEntry,
     ) {
-        answer_entry(reply, self.engine.make_symlink(parent.0, name, target, owner(by)));
+        let (shared, name, target) = (self.0.clone(), name.to_owned(), target.to_owned());
+        self.0.answer(
+            Kind::Metadata,
+            0,
+            move |engine| engine.make_symlink(parent.0, &name, &target, owner(by)),
+            move |result| shared.reply_entry(reply, result),
+        );
     }
 
     fn rename(
@@ -304,19 +569,50 @@ impl Filesystem for Squeeze {
         reply: ReplyEmpty,
     ) {
         let flags = rfs::RenameFlags::from_bits_retain(flags.bits());
-        answer(reply, self.engine.rename(parent.0, name, new_parent.0, new_name, flags));
+        let (name, new_name) = (name.to_owned(), new_name.to_owned());
+        let work = move |engine: &Engine| engine.rename(parent.0, &name, new_parent.0, &new_name, flags);
+        self.0.answer(Kind::Metadata, 0, work, move |result| answer(reply, result));
     }
 
     fn link(&self, _req: &Request, ino: INodeNo, parent: INodeNo, name: &OsStr, reply: ReplyEntry) {
-        answer_entry(reply, self.engine.link(ino.0, parent.0, name));
+        let (shared, name) = (self.0.clone(), name.to_owned());
+        self.0.answer(
+            Kind::Metadata,
+            0,
+            move |engine| engine.link(ino.0, parent.0, &name),
+            move |result| shared.reply_entry(reply, result),
+        );
     }
 
-    fn open(&self, _req: &Request, ino: INodeNo, flags: OpenFlags, _kill_suid_gid: bool, reply: ReplyOpen) {
-        match self.engine.open(ino.0, writes(flags), flags.0 & libc::O_TRUNC != 0) {
-            // The kernel still drops its copy if size or time are not as before
-            Ok(()) => reply.opened(FILE, FopenFlags::FOPEN_KEEP_CACHE),
-            Err(error) => reply.error(code(error)),
-        }
+    fn open(&self, _req: &Request, ino: INodeNo, flags: OpenFlags, kill_suid_gid: bool, reply: ReplyOpen) {
+        let drop_rights = kill_suid_gid && self.0.root;
+        let (shared, by) = (self.0.clone(), self.0.clone());
+        self.0.answer(
+            Kind::Metadata,
+            0,
+            move |engine| {
+                if drop_rights {
+                    engine.drop_rights(ino.0)?;
+                }
+                let truncate = flags.0 & libc::O_TRUNC != 0;
+                engine.open_with(ino.0, writes(flags), truncate, &|file| by.direct(file))
+            },
+            move |result| match result {
+                Ok(opened) => {
+                    let flags = shared.open_flags(&opened);
+                    match &opened.direct {
+                        Some(direct) => {
+                            // SAFETY: the number belongs to this session and is not closed here
+                            let backing = unsafe { reply.wrap_backing(direct_id(direct)) };
+                            reply.opened_passthrough(FILE, flags, &backing);
+                            let _ = backing.into_raw();
+                        }
+                        None => reply.opened(FILE, flags),
+                    }
+                }
+                Err(error) => reply.error(code(error)),
+            },
+        );
     }
 
     fn create(
@@ -338,12 +634,27 @@ impl Filesystem for Squeeze {
             exclusive: flags.0 & libc::O_EXCL != 0,
             truncate: flags.0 & libc::O_TRUNC != 0,
         };
-        match self.engine.create(parent.0, name, how, owner(by)) {
-            Ok((ino, meta)) => {
-                reply.created(&TTL, &attr(ino, &meta), Generation(0), FILE, FopenFlags::FOPEN_KEEP_CACHE);
-            }
-            Err(error) => reply.error(code(error)),
-        }
+        let (shared, name, helper) = (self.0.clone(), name.to_owned(), self.0.clone());
+        self.0.answer(
+            Kind::Metadata,
+            0,
+            move |engine| engine.create_with(parent.0, &name, how, owner(by), &|file| helper.direct(file)),
+            move |result| match result {
+                Ok((ino, meta, opened)) => {
+                    let (flags, attr) = (shared.open_flags(&opened), attr(ino, &meta));
+                    match &opened.direct {
+                        Some(direct) => {
+                            // SAFETY: the number belongs to this session and is not closed here
+                            let backing = unsafe { reply.wrap_backing(direct_id(direct)) };
+                            reply.created_passthrough(&shared.ttl, &attr, Generation(0), FILE, flags, &backing);
+                            let _ = backing.into_raw();
+                        }
+                        None => reply.created(&shared.ttl, &attr, Generation(0), FILE, flags),
+                    }
+                }
+                Err(error) => reply.error(code(error)),
+            },
+        );
     }
 
     fn read(
@@ -360,16 +671,24 @@ impl Filesystem for Squeeze {
         thread_local! {
             static BUFFER: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
         }
-        BUFFER.with_borrow_mut(|buf| {
-            let size = size as usize;
-            if buf.len() < size {
-                buf.resize(size, 0);
-            }
-            match self.engine.read(ino.0, &mut buf[..size], offset) {
-                Ok(n) => reply.data(&buf[..n]),
+        let size = size as usize;
+        // The result stays in the buffer of the thread that did the work
+        self.0.answer(
+            Kind::Read,
+            size,
+            move |engine| {
+                BUFFER.with_borrow_mut(|buf| {
+                    if buf.len() < size {
+                        buf.resize(size, 0);
+                    }
+                    engine.read(ino.0, &mut buf[..size], offset)
+                })
+            },
+            move |result| match result {
+                Ok(n) => BUFFER.with_borrow(|buf| reply.data(&buf[..n])),
                 Err(error) => reply.error(code(error)),
-            }
-        });
+            },
+        );
     }
 
     fn write(
@@ -379,19 +698,42 @@ impl Filesystem for Squeeze {
         _fh: FileHandle,
         offset: u64,
         data: &[u8],
-        _write_flags: WriteFlags,
+        write_flags: WriteFlags,
         _flags: OpenFlags,
         _lock_owner: Option<LockOwner>,
         reply: ReplyWrite,
     ) {
-        match self.engine.write(ino.0, data, offset) {
-            Ok(()) => reply.written(data.len() as u32),
+        let drop_rights = self.0.root && write_flags.contains(WriteFlags::FUSE_WRITE_KILL_SUIDGID);
+        let write = move |engine: &Engine, data: &[u8]| {
+            if drop_rights {
+                engine.drop_rights(ino.0)?;
+            }
+            engine.write(ino.0, data, offset)
+        };
+        let (kind, bytes) = (Kind::Write, data.len());
+        let reply = move |result| match result {
+            Ok(()) => reply.written(bytes as u32),
             Err(error) => reply.error(code(error)),
+        };
+        // Like `answer`, but the data is copied only if a helper does it
+        let slow = &self.0.slow[kind as usize];
+        if !slow.is_slow() {
+            self.0.pace.arrived();
+            let start = Instant::now();
+            let result = quickly(|| write(&self.0.engine, data));
+            if !would_wait(&result) {
+                slow.took(start.elapsed(), kind.expected(bytes));
+                reply(result);
+                return self.0.pace.answered(bytes);
+            }
         }
+        let data = data.to_vec();
+        self.0.answer(kind, bytes, move |engine| write(engine, &data), reply);
     }
 
     fn flush(&self, _req: &Request, ino: INodeNo, _fh: FileHandle, _lock_owner: LockOwner, reply: ReplyEmpty) {
-        answer(reply, self.engine.flush(ino.0));
+        // Comes only if closing can fail, and then it also takes long
+        self.0.answer(Kind::Long, 0, move |engine| engine.flush(ino.0), move |result| answer(reply, result));
     }
 
     fn release(
@@ -404,68 +746,140 @@ impl Filesystem for Squeeze {
         _flush: bool,
         reply: ReplyEmpty,
     ) {
-        self.engine.close(ino.0, writes(flags));
-        reply.ok();
+        let work = move |engine: &Engine| engine.close(ino.0, writes(flags));
+        let shared = self.0.clone();
+        self.0.answer(Kind::Metadata, 0, work, move |_| {
+            reply.ok();
+            if writes(flags)
+                && shared.direct.load(Ordering::Relaxed)
+                && let Some(link) = shared.link.get()
+            {
+                // What was written through mapped memory changed the time without the kernel noticing
+                let _ = link.notifier.inval_inode(ino, -1, 0);
+            }
+        });
     }
 
     fn fsync(&self, _req: &Request, ino: INodeNo, _fh: FileHandle, datasync: bool, reply: ReplyEmpty) {
-        answer(reply, self.engine.sync(ino.0, datasync));
+        self.0.answer(Kind::Long, 0, move |engine| engine.sync(ino.0, datasync), move |result| answer(reply, result));
     }
 
     fn opendir(&self, _req: &Request, _ino: INodeNo, _flags: OpenFlags, reply: ReplyOpen) {
-        let handle = self.next_folder.fetch_add(1, Ordering::Relaxed);
-        reply.opened(FileHandle(handle), FopenFlags::empty());
+        let handle = self.0.next_folder.fetch_add(1, Ordering::Relaxed);
+        // The kernel drops its copy when it changes something in the folder
+        reply.opened(FileHandle(handle), FopenFlags::FOPEN_CACHE_DIR | FopenFlags::FOPEN_KEEP_CACHE);
     }
 
     fn readdir(&self, _req: &Request, ino: INodeNo, fh: FileHandle, offset: u64, mut reply: ReplyDirectory) {
-        let mut folders = self.folders.lock().unwrap();
-        // From the start means that the program wants to see changes
-        if offset == 0 || !folders.contains_key(&fh.0) {
-            drop(folders);
-            let entries = match self.engine.entries(ino.0) {
-                Ok(entries) => entries,
-                Err(error) => return reply.error(code(error)),
-            };
-            folders = self.folders.lock().unwrap();
-            folders.insert(fh.0, entries);
-        }
-        let entries = &folders[&fh.0];
-        let dots = [(ino.0, "."), (self.engine.parent(ino.0), "..")];
-        let dots = dots.iter().map(|(ino, name)| (INodeNo(*ino), FileType::Directory, OsStr::new(name)));
-        let entries = entries
-            .iter()
-            .map(|(ino, of, name)| (ino.map_or(UNKNOWN_INO, INodeNo), kind(*of), name.as_os_str()));
-        for (at, (ino, kind, name)) in (1..).zip(dots.chain(entries)).skip(offset as usize) {
-            if reply.add(ino, at, kind, name) {
-                break;
-            }
-        }
-        reply.ok();
+        let shared = self.0.clone();
+        self.0.answer(
+            Kind::Metadata,
+            0,
+            move |engine| Ok((shared.folder(engine, ino.0, fh.0, offset == 0)?, engine.parent(ino.0))),
+            move |result| {
+                let (entries, parent) = match result {
+                    Ok(found) => found,
+                    Err(error) => return reply.error(code(error)),
+                };
+                for at in offset.. {
+                    let full = match at {
+                        0 => reply.add(ino, 1, FileType::Directory, "."),
+                        1 => reply.add(INodeNo(parent), 2, FileType::Directory, ".."),
+                        _ => match place(&entries, at) {
+                            Some((ino, of, name)) => {
+                                reply.add(ino.map_or(UNKNOWN_INO, INodeNo), at + 1, kind(*of), name)
+                            }
+                            None => break,
+                        },
+                    };
+                    if full {
+                        break;
+                    }
+                }
+                reply.ok();
+            },
+        );
+    }
+
+    fn readdirplus(&self, _req: &Request, ino: INodeNo, fh: FileHandle, offset: u64, mut reply: ReplyDirectoryPlus) {
+        /// What an entry takes besides its name
+        const ENTRY: usize = 152;
+        let (shared, after) = (self.0.clone(), self.0.clone());
+        let room = reply.remaining_capacity();
+        self.0.answer(
+            Kind::Metadata,
+            0,
+            move |engine| {
+                let entries = shared.folder(engine, ino.0, fh.0, offset == 0)?;
+                // As many as there is room for. One that cannot be looked up is listed all the same.
+                let (mut found, mut left) = (Vec::new(), room);
+                for at in offset.max(2).. {
+                    let Some((_, _, name)) = place(&entries, at) else { break };
+                    let Some(rest) = left.checked_sub(ENTRY + name.len()) else { break };
+                    left = rest;
+                    found.push(engine.lookup(ino.0, name).ok());
+                }
+                Ok((entries, engine.parent(ino.0), found))
+            },
+            move |result| {
+                let (entries, parent, found) = match result {
+                    Ok(found) => found,
+                    Err(error) => return reply.error(code(error)),
+                };
+                let mut full = false;
+                for (at, ino) in [(0, ino), (1, INodeNo(parent))] {
+                    if offset <= at && !full {
+                        let name = if at == 0 { "." } else { ".." };
+                        full = reply.add_without_attr(ino, at + 1, FileType::Directory, name);
+                    }
+                }
+                for (at, found) in (offset.max(2)..).zip(found) {
+                    let Some((_, of, name)) = place(&entries, at) else { break };
+                    match found {
+                        Some((ino, meta)) => {
+                            let attr = attr(ino, &meta);
+                            full = full || reply.add(at + 1, name, &after.ttl, &attr, Generation(0));
+                            if full {
+                                // The kernel never hears of it
+                                after.engine.forget(ino, 1);
+                            }
+                        }
+                        None => full = full || reply.add_without_attr(UNKNOWN_INO, at + 1, kind(*of), name),
+                    }
+                }
+                reply.ok();
+            },
+        );
     }
 
     fn releasedir(&self, _req: &Request, _ino: INodeNo, fh: FileHandle, _flags: OpenFlags, reply: ReplyEmpty) {
-        self.folders.lock().unwrap().remove(&fh.0);
+        self.0.folders.lock().unwrap().remove(&fh.0);
         reply.ok();
     }
 
     fn fsyncdir(&self, _req: &Request, ino: INodeNo, _fh: FileHandle, _datasync: bool, reply: ReplyEmpty) {
-        answer(reply, self.engine.sync_folder(ino.0));
+        self.0.answer(Kind::Long, 0, move |engine| engine.sync_folder(ino.0), move |result| answer(reply, result));
     }
 
     fn statfs(&self, _req: &Request, _ino: INodeNo, reply: ReplyStatfs) {
-        match rfs::fstatvfs(self.engine.lower().root()) {
-            Ok(s) => reply.statfs(
-                s.f_blocks,
-                s.f_bfree,
-                s.f_bavail,
-                s.f_files,
-                s.f_ffree,
-                s.f_bsize as u32,
-                s.f_namemax as u32,
-                s.f_frsize as u32,
-            ),
-            Err(error) => reply.error(code(error.into())),
-        }
+        self.0.answer(
+            Kind::Metadata,
+            0,
+            |engine| Ok(rfs::fstatvfs(engine.lower().root())?),
+            move |result| match result {
+                Ok(s) => reply.statfs(
+                    s.f_blocks,
+                    s.f_bfree,
+                    s.f_bavail,
+                    s.f_files,
+                    s.f_ffree,
+                    s.f_bsize as u32,
+                    s.f_namemax as u32,
+                    s.f_frsize as u32,
+                ),
+                Err(error) => reply.error(code(error)),
+            },
+        );
     }
 
     fn setxattr(
@@ -481,12 +895,13 @@ impl Filesystem for Squeeze {
     ) {
         let text = name.to_string_lossy();
         if text == COMPRESS {
-            let go_on = &mut || !self.engine.queue().stopped();
-            return match self.engine.compress(ino.0, go_on) {
-                Ok(Outcome::InUse | Outcome::Changed) => reply.error(Errno::EBUSY),
-                Ok(_) => reply.ok(),
-                Err(error) => reply.error(code(error)),
+            let work = move |engine: &Engine| {
+                match engine.compress(ino.0, &mut || !engine.queue().stopped())? {
+                    Outcome::InUse | Outcome::Changed => Err(rustix::io::Errno::BUSY.into()),
+                    _ => Ok(()),
+                }
             };
+            return self.0.answer(Kind::Long, 0, work, move |result| answer(reply, result));
         }
         if text.starts_with(OURS) {
             return reply.error(Errno::EPERM);
@@ -495,30 +910,35 @@ impl Filesystem for Squeeze {
             // The kernel would not check them on this mount
             return reply.error(Errno::EOPNOTSUPP);
         }
-        answer(reply, self.engine.set_xattr(ino.0, name, value, flags.bits() as u32));
+        let (name, value) = (name.to_owned(), value.to_vec());
+        let work = move |engine: &Engine| engine.set_xattr(ino.0, &name, &value, flags.bits() as u32);
+        self.0.answer(Kind::Metadata, 0, work, move |result| answer(reply, result));
     }
 
     fn getxattr(&self, _req: &Request, ino: INodeNo, name: &OsStr, size: u32, reply: ReplyXattr) {
-        let value = if name == STORED {
-            match self.engine.stored_size(ino.0) {
-                Ok(Some(size)) => Ok(size.to_string().into_bytes()),
-                Ok(None) => return reply.error(Errno::ENODATA),
-                Err(error) => Err(error),
+        let name = name.to_owned();
+        let work = move |engine: &Engine| {
+            if name == STORED {
+                let size = engine.stored_size(ino.0)?.ok_or(rustix::io::Errno::NODATA)?;
+                Ok(size.to_string().into_bytes())
+            } else if name == QUEUE {
+                Ok(engine.waiting().to_string().into_bytes())
+            } else {
+                engine.get_xattr(ino.0, &name)
             }
-        } else if name == QUEUE {
-            Ok(self.engine.waiting().to_string().into_bytes())
-        } else {
-            self.engine.get_xattr(ino.0, name)
         };
-        answer_xattr(reply, size, value);
+        self.0.answer(Kind::Metadata, 0, work, move |result| answer_xattr(reply, size, result));
     }
 
     fn listxattr(&self, _req: &Request, ino: INodeNo, size: u32, reply: ReplyXattr) {
-        answer_xattr(reply, size, self.engine.list_xattrs(ino.0));
+        let work = move |engine: &Engine| engine.list_xattrs(ino.0);
+        self.0.answer(Kind::Metadata, 0, work, move |result| answer_xattr(reply, size, result));
     }
 
     fn removexattr(&self, _req: &Request, ino: INodeNo, name: &OsStr, reply: ReplyEmpty) {
-        answer(reply, self.engine.remove_xattr(ino.0, name));
+        let name = name.to_owned();
+        let work = move |engine: &Engine| engine.remove_xattr(ino.0, &name);
+        self.0.answer(Kind::Metadata, 0, work, move |result| answer(reply, result));
     }
 
     fn ioctl(
@@ -537,7 +957,7 @@ impl Filesystem for Squeeze {
 
     fn fallocate(
         &self,
-        _req: &Request,
+        req: &Request,
         ino: INodeNo,
         _fh: FileHandle,
         offset: u64,
@@ -546,13 +966,49 @@ impl Filesystem for Squeeze {
         reply: ReplyEmpty,
     ) {
         let mode = rfs::FallocateFlags::from_bits_retain(mode.bits() as u32);
-        answer(reply, self.engine.allocate(ino.0, offset, length, mode));
+        let drop_rights = self.0.root && !by_root(req);
+        let work = move |engine: &Engine| {
+            engine.allocate(ino.0, offset, length, mode)?;
+            if drop_rights { engine.drop_rights(ino.0) } else { Ok(()) }
+        };
+        self.0.answer(Kind::Long, 0, work, move |result| answer(reply, result));
+    }
+
+    fn copy_file_range(
+        &self,
+        req: &Request,
+        from: INodeNo,
+        _from_handle: FileHandle,
+        from_at: u64,
+        to: INodeNo,
+        _to_handle: FileHandle,
+        to_at: u64,
+        len: u64,
+        _flags: CopyFileRangeFlags,
+        reply: ReplyCopyFileRange,
+    ) {
+        let drop_rights = self.0.root && !by_root(req);
+        let work = move |engine: &Engine| {
+            if drop_rights {
+                engine.drop_rights(to.0)?;
+            }
+            engine.copy(from.0, from_at, to.0, to_at, len)
+        };
+        self.0.answer(Kind::Long, 0, work, move |result| match result {
+            Ok(copied) => reply.copied(copied),
+            Err(error) => reply.error(code(error)),
+        });
     }
 
     fn lseek(&self, _req: &Request, ino: INodeNo, _fh: FileHandle, offset: u64, whence: Whence, reply: ReplyLseek) {
-        match self.engine.seek(ino.0, offset, whence == Whence::Data) {
-            Ok(offset) => reply.offset(offset),
-            Err(error) => reply.error(code(error)),
-        }
+        self.0.answer(
+            Kind::Metadata,
+            0,
+            move |engine| engine.seek(ino.0, offset, whence == Whence::Data),
+            move |result| match result {
+                Ok(offset) => reply.offset(offset),
+                Err(error) => reply.error(code(error)),
+            },
+        );
     }
 }

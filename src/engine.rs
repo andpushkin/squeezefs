@@ -4,22 +4,28 @@
 //! for its compressed or unpacked version while programs have it open.
 //!
 //! Locks are taken in this order: state of a file, tree, lists of a folder.
+//!
+//! Work that is called through `quickly` does not wait for long: if it would have to, it fails
+//! with `WouldBlock` before it has changed anything, and can be tried again elsewhere.
 
+use std::any::Any;
+use std::cell::Cell;
 use std::collections::BTreeSet;
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
-use std::io;
+use std::io::{self, IoSliceMut};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, RwLock, TryLockError};
 use std::time::{Duration, Instant};
 
 use rustix::fs::{self as rfs, AtFlags, FileType, Mode, OFlags, RenameFlags, Timespec, Timestamps};
-use rustix::io::Errno;
+use rustix::io::{Errno, ReadWriteFlags};
 
 use crate::format::{self, HEADER_LEN, Packed, Reader};
+use crate::helpers::Helpers;
 use crate::index::{Checked, Compressed, Index};
 use crate::lower::{HIDDEN, Lower, Meta, Stamp, Temp, can_be_replaced, copy_metadata, parent};
 use crate::policy;
@@ -96,12 +102,28 @@ impl Backing {
     }
 }
 
+/// Lets the kernel read and write a plain file without asking us. Kept as long as the file is open.
+pub type Direct = Arc<dyn Any + Send + Sync>;
+
+/// What a program gets when it opens a file
+pub struct Opened {
+    /// All handles of a file have the same, or all have none
+    pub direct: Option<Direct>,
+    /// False if we may only write to the file below
+    pub readable: bool,
+}
+
 #[derive(Default)]
 struct State {
     opens: u32,
     /// How many of them can write. As long as there are any, the file is plain.
     writers: u32,
     backing: Option<Arc<Backing>>,
+    /// Set by the first one that opens the file, for all others too. The kernel then uses this
+    /// very file, so it must not be swapped.
+    direct: Option<Direct>,
+    /// It was written, and nobody looked yet whether it looks like one of ours now
+    unchecked: bool,
     /// What we found out, valid until the file changes
     known: Option<(Stamp, Layout)>,
     /// How often it was unpacked to be changed
@@ -124,6 +146,11 @@ pub struct Engine {
     /// Folders whose lists must be saved
     unsaved: Mutex<BTreeSet<u64>>,
     queue: Queue,
+    helpers: Helpers,
+    /// The filesystem below cannot say whether data is in memory
+    cannot_tell: AtomicBool,
+    /// Told when a file was swapped, because its metadata changed a little
+    swapped: OnceLock<Box<dyn Fn(u64) + Send + Sync>>,
 }
 
 /// An entry of a folder. The inode is `None` if the kernel does not know it yet.
@@ -137,6 +164,64 @@ fn is(error: &io::Error, errnos: &[Errno]) -> bool {
     Errno::from_io_error(error).is_some_and(|errno| errnos.contains(&errno))
 }
 
+thread_local! {
+    static QUICK: Cell<bool> = const { Cell::new(false) };
+}
+
+/// See the top of this file.
+pub fn quickly<T>(work: impl FnOnce() -> T) -> T {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            QUICK.set(false);
+        }
+    }
+    QUICK.set(true);
+    let _reset = Reset;
+    work()
+}
+
+/// Must be called before anything that takes long.
+fn may_wait() -> io::Result<()> {
+    if QUICK.get() { Err(io::ErrorKind::WouldBlock.into()) } else { Ok(()) }
+}
+
+fn lock(node: &Node) -> io::Result<MutexGuard<'_, State>> {
+    match node.state.try_lock() {
+        Ok(state) => Ok(state),
+        Err(TryLockError::WouldBlock) => {
+            may_wait()?;
+            Ok(node.state.lock().unwrap())
+        }
+        Err(TryLockError::Poisoned(error)) => panic!("{error}"),
+    }
+}
+
+/// Whether a program wrote something that we would take for a compressed file
+fn looks_like_ours(state: &State) -> bool {
+    match state.backing.as_deref() {
+        Some(Backing { data: Data::Plain(file), read: true, .. }) => {
+            format::logical_size(file).is_ok_and(|size| size.is_some())
+        }
+        // We could not look, `wrap` can perhaps
+        Some(Backing { data: Data::Plain(_), .. }) => true,
+        _ => false,
+    }
+}
+
+/// Reads only what is in memory.
+fn read_from_memory(file: &File, buf: &mut [u8], offset: u64) -> rustix::io::Result<usize> {
+    let mut done = 0;
+    while done < buf.len() {
+        let rest = &mut [IoSliceMut::new(&mut buf[done..])];
+        match rustix::io::preadv2(file, rest, offset + done as u64, ReadWriteFlags::NOWAIT)? {
+            0 => break,
+            n => done += n,
+        }
+    }
+    Ok(done)
+}
+
 impl Engine {
     pub fn new(lower: Lower, options: Options) -> Engine {
         let tree = Tree::new(Node::default(), lower.case_insensitive());
@@ -146,7 +231,19 @@ impl Engine {
             tree: RwLock::new(tree),
             unsaved: Mutex::default(),
             queue: Queue::default(),
+            helpers: Helpers::new(16),
+            cannot_tell: AtomicBool::new(false),
+            swapped: OnceLock::new(),
         }
+    }
+
+    pub fn helpers(&self) -> &Helpers {
+        &self.helpers
+    }
+
+    /// Must not call the engine.
+    pub fn when_swapped(&self, tell: impl Fn(u64) + Send + Sync + 'static) {
+        let _ = self.swapped.set(Box::new(tell));
     }
 
     pub fn lower(&self) -> &Lower {
@@ -227,13 +324,27 @@ impl Engine {
 
     // What a file is
 
+    /// Does something with a file or folder by its path. The tree is not locked meanwhile, because
+    /// a disk can be slow. If a folder above was renamed at the same time, it is done again.
+    fn by_path<T>(&self, ino: u64, work: impl Fn(&Path) -> io::Result<T>) -> io::Result<T> {
+        let path = || self.tree.read().unwrap().path(ino).ok_or_else(stale);
+        let mut before = path()?;
+        loop {
+            let result = work(&before);
+            let after = path()?;
+            if after == before {
+                return result;
+            }
+            before = after;
+        }
+    }
+
     /// The metadata of the file below
     fn below(&self, ino: u64, state: &State) -> io::Result<Meta> {
         if let Some(backing) = &state.backing {
             return Meta::of(backing.file());
         }
-        let tree = self.tree.read().unwrap();
-        self.lower.stat(&tree.path(ino).ok_or_else(stale)?)
+        self.by_path(ino, |path| self.lower.stat(path))
     }
 
     fn layout(&self, ino: u64, state: &mut State, meta: &Meta) -> io::Result<Layout> {
@@ -273,19 +384,20 @@ impl Engine {
         if meta.size < HEADER_LEN as u64 {
             return Ok(Layout::Plain);
         }
-        let path = tree.path(ino).ok_or_else(stale)?;
-        let file = match self.lower.open_file(&path, OFlags::RDONLY | OFlags::NONBLOCK) {
-            Ok(file) => file,
+        drop(tree);
+        let size = self.by_path(ino, |path| {
+            format::logical_size(&self.lower.open_file(path, OFlags::RDONLY | OFlags::NONBLOCK)?)
+        });
+        match size {
             // We never leave a compressed file that we cannot read
-            Err(error) if is(&error, &[Errno::ACCESS, Errno::PERM]) => return Ok(Layout::Plain),
-            Err(error) => return Err(error),
-        };
-        Ok(format::logical_size(&file)?.map_or(Layout::Plain, Layout::Packed))
+            Err(error) if is(&error, &[Errno::ACCESS, Errno::PERM]) => Ok(Layout::Plain),
+            size => Ok(size?.map_or(Layout::Plain, Layout::Packed)),
+        }
     }
 
     pub fn stat(&self, ino: u64) -> io::Result<Meta> {
         let node = self.node(ino)?;
-        let mut state = node.state.lock().unwrap();
+        let mut state = lock(&node)?;
         self.stat_locked(ino, &mut state)
     }
 
@@ -300,7 +412,7 @@ impl Engine {
     /// The size of the compressed file, `None` if it is not compressed
     pub fn stored_size(&self, ino: u64) -> io::Result<Option<u64>> {
         let node = self.node(ino)?;
-        let mut state = node.state.lock().unwrap();
+        let mut state = lock(&node)?;
         let meta = self.below(ino, &state)?;
         let layout = self.layout(ino, &mut state, &meta)?;
         Ok(matches!(layout, Layout::Packed(_)).then_some(meta.size))
@@ -377,6 +489,7 @@ impl Engine {
         if self.layout(ino, state, &meta)? == Layout::Plain {
             return Ok(());
         }
+        may_wait()?;
         self.open_backing(ino, state, false)?;
         let backing = state.backing.clone().ok_or_else(stale)?;
         let Data::Packed(reader) = &backing.data else { return Ok(()) };
@@ -417,7 +530,7 @@ impl Engine {
     /// For leaving squeezefs. What a program wrote is what remains, even if that looks compressed.
     pub fn unpack(&self, ino: u64) -> io::Result<bool> {
         let node = self.node(ino)?;
-        let mut state = node.state.lock().unwrap();
+        let mut state = lock(&node)?;
         let before = state.rewrites;
         let result = self.make_plain(ino, &node, &mut state, false);
         state.backing = None;
@@ -486,13 +599,27 @@ impl Engine {
     }
 
     pub fn open(&self, ino: u64, write: bool, truncate: bool) -> io::Result<()> {
+        self.open_with(ino, write, truncate, &|_| None).map(drop)
+    }
+
+    /// Asks `direct` whether the kernel may use a plain file itself, if nobody has it open yet.
+    pub fn open_with(
+        &self,
+        ino: u64,
+        write: bool,
+        truncate: bool,
+        direct: &dyn Fn(&File) -> Option<Direct>,
+    ) -> io::Result<Opened> {
         let node = self.node(ino)?;
-        let mut state = node.state.lock().unwrap();
+        let mut state = lock(&node)?;
         let result = self.open_locked(ino, &node, &mut state, write, truncate);
-        if result.is_err() && state.opens == 0 {
-            state.backing = None;
+        if result.is_err() {
+            if state.opens == 0 {
+                state.backing = None;
+            }
+            result?;
         }
-        result
+        Ok(self.opened(ino, &mut state, write, direct))
     }
 
     fn open_locked(
@@ -515,48 +642,148 @@ impl Engine {
             rfs::futimens(file, &times(None, None))?;
             state.known = None;
         }
-        state.opens += 1;
-        state.writers += u32::from(write);
-        self.unqueue(ino);
         Ok(())
     }
 
-    pub fn close(&self, ino: u64, write: bool) {
-        let Ok(node) = self.node(ino) else { return };
-        let mut state = node.state.lock().unwrap();
+    /// Counts a new handle.
+    fn opened(
+        &self,
+        ino: u64,
+        state: &mut State,
+        write: bool,
+        direct: &dyn Fn(&File) -> Option<Direct>,
+    ) -> Opened {
+        let backing = state.backing.as_deref();
+        if state.opens == 0 {
+            state.direct = match backing.map(|backing| &backing.data) {
+                Some(Data::Plain(file)) => direct(file),
+                _ => None,
+            };
+        }
+        let readable = backing.is_some_and(|backing| backing.read);
+        state.opens += 1;
+        state.writers += u32::from(write);
+        self.unqueue(ino);
+        Opened { direct: state.direct.clone(), readable }
+    }
+
+    pub fn close(&self, ino: u64, write: bool) -> io::Result<()> {
+        let node = self.node(ino)?;
+        let mut state = lock(&node)?;
+        let wrap = state.opens <= 1 && (write || state.unchecked) && looks_like_ours(&state);
+        if wrap {
+            // This takes long
+            may_wait()?;
+        }
         state.opens = state.opens.saturating_sub(1);
         if write {
             state.writers = state.writers.saturating_sub(1);
             self.written(ino, &node, &mut state);
         }
         if state.opens == 0 {
-            state.backing = None;
-            self.enqueue(ino, &mut state);
+            self.closed(ino, &mut state, wrap);
         }
+        Ok(())
     }
 
     /// After a change
     fn written(&self, ino: u64, node: &Node, state: &mut State) {
         node.version.fetch_add(1, Ordering::Relaxed);
         state.known = None;
+        state.unchecked = true;
         // Its size and time may be the same as before
         self.list(ino, None, None);
-        if state.writers == 0
+    }
+
+    /// After the last handle was closed
+    fn closed(&self, ino: u64, state: &mut State, wrap: bool) {
+        state.unchecked = false;
+        if wrap
             && let Err(error) = self.wrap(ino, state)
         {
             log::warn!("cannot check a written file: {error}");
         }
+        state.backing = None;
+        state.direct = None;
+        self.enqueue(ino, state);
     }
 
     fn backing(&self, ino: u64) -> io::Result<Arc<Backing>> {
-        self.node(ino)?.state.lock().unwrap().backing.clone().ok_or_else(|| Errno::BADF.into())
+        lock(&*self.node(ino)?)?.backing.clone().ok_or_else(|| Errno::BADF.into())
     }
 
     pub fn read(&self, ino: u64, buf: &mut [u8], offset: u64) -> io::Result<usize> {
-        match &self.backing(ino)?.data {
-            Data::Plain(file) => format::read_up_to(file, buf, offset),
-            Data::Packed(reader) => reader.read_at(buf, offset),
+        let backing = self.backing(ino)?;
+        match &backing.data {
+            Data::Plain(file) => {
+                if QUICK.get() && !self.cannot_tell.load(Ordering::Relaxed) {
+                    match read_from_memory(file, buf, offset) {
+                        Err(Errno::OPNOTSUPP | Errno::NOSYS | Errno::INVAL) => {
+                            self.cannot_tell.store(true, Ordering::Relaxed);
+                        }
+                        result => return Ok(result?),
+                    }
+                }
+                format::read_up_to(file, buf, offset)
+            }
+            Data::Packed(reader) => {
+                let ready = if QUICK.get() { Some(reader.read_ready(buf, offset)?) } else { None };
+                for index in reader.ahead(offset, buf.len()) {
+                    let backing = backing.clone();
+                    self.helpers.run(move || {
+                        if let Data::Packed(reader) = &backing.data {
+                            reader.prepare(index);
+                        }
+                    });
+                }
+                ready.map_or_else(|| reader.read_at(buf, offset), Ok)
+            }
         }
+    }
+
+    /// Copies data between open files, returns how much. Less than asked for does not mean the end,
+    /// only 0 does.
+    pub fn copy(&self, from: u64, from_at: u64, to: u64, to_at: u64, len: u64) -> io::Result<u64> {
+        const MOST: u64 = 128 << 20;
+        const MOST_BY_HAND: usize = 8 << 20;
+        let (from, to) = (self.backing(from)?, self.backing(to)?);
+        if let Data::Plain(file) = &from.data {
+            let (mut from_at, mut to_at) = (from_at, to_at);
+            let len = len.min(MOST) as usize;
+            match rfs::copy_file_range(file, Some(&mut from_at), to.file(), Some(&mut to_at), len) {
+                Err(Errno::XDEV | Errno::INVAL | Errno::OPNOTSUPP | Errno::NOSYS | Errno::BADF) => {}
+                result => return Ok(result? as u64),
+            }
+        }
+        let len = len.min(MOST_BY_HAND as u64) as usize;
+        let mut buf = vec![0; format::CHUNK];
+        let mut done = 0;
+        while done < len {
+            let part = &mut buf[..format::CHUNK.min(len - done)];
+            let at = from_at + done as u64;
+            let n = match &from.data {
+                Data::Plain(file) => format::read_up_to(file, part, at)?,
+                Data::Packed(reader) => reader.read_at(part, at)?,
+            };
+            if n == 0 {
+                break;
+            }
+            to.file().write_all_at(&part[..n], to_at + done as u64)?;
+            done += n;
+        }
+        Ok(done as u64)
+    }
+
+    /// A program that was changed must not keep the rights of its owner. The filesystem below sees
+    /// to that, unless we are root.
+    pub fn drop_rights(&self, ino: u64) -> io::Result<()> {
+        let meta = self.stat(ino)?;
+        let group = if meta.mode & 0o010 != 0 { Mode::SGID.bits() } else { 0 };
+        let rights = meta.mode & (Mode::SUID.bits() | group);
+        if meta.is_file() && rights != 0 {
+            self.set_mode(ino, meta.mode & 0o7777 & !rights)?;
+        }
+        Ok(())
     }
 
     pub fn write(&self, ino: u64, data: &[u8], offset: u64) -> io::Result<()> {
@@ -596,15 +823,21 @@ impl Engine {
 
     pub fn truncate(&self, ino: u64, size: u64) -> io::Result<()> {
         let node = self.node(ino)?;
-        let mut state = node.state.lock().unwrap();
-        let result = self
-            .make_plain(ino, &node, &mut state, size == 0)
-            .and_then(|()| self.open_backing(ino, &mut state, true))
-            .and_then(|()| self.backing_of(&state)?.file().set_len(size));
-        self.written(ino, &node, &mut state);
+        let mut state = lock(&node)?;
+        let plain = self.make_plain(ino, &node, &mut state, size == 0);
+        let result = match plain {
+            Ok(()) => {
+                let result = self
+                    .open_backing(ino, &mut state, true)
+                    .and_then(|()| self.backing_of(&state)?.file().set_len(size));
+                self.written(ino, &node, &mut state);
+                result
+            }
+            error => error,
+        };
         if state.opens == 0 {
-            state.backing = None;
-            self.enqueue(ino, &mut state);
+            let wrap = state.unchecked && looks_like_ours(&state);
+            self.closed(ino, &mut state, wrap);
         }
         result
     }
@@ -723,6 +956,9 @@ impl Engine {
         if node.version.load(Ordering::Relaxed) != version {
             return Ok(Outcome::Changed);
         }
+        if state.direct.is_some() {
+            return Ok(Outcome::InUse);
+        }
         copy_metadata(&src, &temp.file)?;
         match self.swap(ino, &mut temp, meta.stamp()) {
             Ok(()) => {}
@@ -737,6 +973,10 @@ impl Engine {
             state.backing = Some(Arc::new(Backing::packed(reader)));
         }
         self.list_compressed(ino, &mut state)?;
+        drop(state);
+        if let Some(tell) = self.swapped.get() {
+            tell(ino);
+        }
         Ok(Outcome::Compressed)
     }
 
@@ -754,28 +994,29 @@ impl Engine {
         if self.lower.is_hidden(name) {
             return Err(Errno::NOENT.into());
         }
-        let meta = {
-            let tree = self.tree.read().unwrap();
-            self.lower.stat(&self.child_path(&tree, parent, name)?)?
-        };
-        self.add(parent, name, meta)
-    }
-
-    fn add(&self, parent: u64, name: &OsStr, meta: Meta) -> io::Result<(u64, Meta)> {
-        let id = Id { dev: meta.dev, ino: meta.ino, linked: meta.nlink > 1 && !meta.is_dir(), dir: meta.is_dir() };
-        let (ino, node) = {
-            let mut tree = self.tree.write().unwrap();
-            let folder = tree.path(parent).ok_or(Errno::NOENT)?;
-            let same_file = |known: &OsStr| {
-                self.lower.stat(&folder.join(known)).is_ok_and(|other| (other.dev, other.ino) == (meta.dev, meta.ino))
-            };
-            tree.lookup(parent, name, id, &same_file, Node::default)
-        };
-        let result = self.stat_locked(ino, &mut node.state.lock().unwrap());
+        // The kernel lets nobody change this name meanwhile, only folders above it
+        let meta = self.by_path(parent, |folder| self.lower.stat(&folder.join(name)))?;
+        let (ino, node) = self.add(parent, name, meta)?;
+        let result = lock(&node).and_then(|mut state| self.stat_locked(ino, &mut state));
         if result.is_err() {
             self.forget(ino, 1);
         }
         Ok((ino, result?))
+    }
+
+    fn add(&self, parent: u64, name: &OsStr, meta: Meta) -> io::Result<(u64, Arc<Node>)> {
+        let id = Id { dev: meta.dev, ino: meta.ino, linked: meta.nlink > 1 && !meta.is_dir(), dir: meta.is_dir() };
+        let mut tree = self.tree.write().unwrap();
+        let folder = tree.path(parent).ok_or(Errno::NOENT)?;
+        let same_file = |known: &OsStr| {
+            self.lower.stat(&folder.join(known)).is_ok_and(|other| (other.dev, other.ino) == (meta.dev, meta.ino))
+        };
+        Ok(tree.lookup(parent, name, id, &same_file, Node::default))
+    }
+
+    /// Something that was just made is what we made it, no need to look at it again.
+    fn add_new(&self, parent: u64, name: &OsStr, meta: Meta) -> io::Result<(u64, Meta)> {
+        Ok((self.add(parent, name, meta)?.0, meta))
     }
 
     pub fn forget(&self, ino: u64, lookups: u64) {
@@ -787,26 +1028,22 @@ impl Engine {
     }
 
     pub fn entries(&self, ino: u64) -> io::Result<Vec<Entry>> {
+        let names = self.by_path(ino, |folder| {
+            let mut names = self.lower.list(folder)?;
+            names.retain(|(name, _)| !self.lower.is_hidden(name));
+            // Not every filesystem tells the type here
+            for (name, kind) in names.iter_mut().filter(|(_, kind)| *kind == FileType::Unknown) {
+                *kind = self.lower.stat(&folder.join(name)).map_or(FileType::Unknown, |meta| meta.kind());
+            }
+            names.retain(|(_, kind)| *kind != FileType::Unknown);
+            Ok(names)
+        })?;
         let tree = self.tree.read().unwrap();
-        let folder = tree.path(ino).ok_or(Errno::NOENT)?;
-        let names = self.lower.list(&folder)?;
-        let visible = names.into_iter().filter(|(name, _)| !self.lower.is_hidden(name));
-        Ok(visible
-            .filter_map(|(name, kind)| {
-                let kind = match kind {
-                    // Not every filesystem tells the type here
-                    FileType::Unknown => self.lower.stat(&folder.join(&name)).ok()?.kind(),
-                    kind => kind,
-                };
-                Some((tree.child(ino, &name), kind, name))
-            })
-            .collect())
+        Ok(names.into_iter().map(|(name, kind)| (tree.child(ino, &name), kind, name)).collect())
     }
 
     pub fn read_link(&self, ino: u64) -> io::Result<Vec<u8>> {
-        let tree = self.tree.read().unwrap();
-        let path = tree.path(ino).ok_or_else(stale)?;
-        Ok(rfs::readlinkat(self.lower.root(), path, Vec::new())?.into_bytes())
+        self.by_path(ino, |path| Ok(rfs::readlinkat(self.lower.root(), path, Vec::new())?.into_bytes()))
     }
 
     /// Creates something with `make`, and gives it to its owner.
@@ -844,6 +1081,18 @@ impl Engine {
 
     /// Creates a file and opens it.
     pub fn create(&self, parent: u64, name: &OsStr, how: Creation, owner: Owner) -> io::Result<(u64, Meta)> {
+        self.create_with(parent, name, how, owner, &|_| None).map(|(ino, meta, _)| (ino, meta))
+    }
+
+    /// For `direct` see `open_with`.
+    pub fn create_with(
+        &self,
+        parent: u64,
+        name: &OsStr,
+        how: Creation,
+        owner: Owner,
+        direct: &dyn Fn(&File) -> Option<Direct>,
+    ) -> io::Result<(u64, Meta, Opened)> {
         let made = self.make(parent, name, owner, |path| {
             let flags = OFlags::RDWR | OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC;
             Ok(Some(rfs::openat(self.lower.root(), path, flags, Mode::from_raw_mode(how.mode))?.into()))
@@ -851,9 +1100,9 @@ impl Engine {
         let (meta, file) = match made {
             Err(error) if !how.exclusive && is(&error, &[Errno::EXIST]) => {
                 let (ino, meta) = self.lookup(parent, name)?;
-                return match self.open(ino, how.write, how.truncate) {
-                    Ok(()) if how.truncate => Ok((ino, self.stat(ino)?)),
-                    Ok(()) => Ok((ino, meta)),
+                return match self.open_with(ino, how.write, how.truncate, direct) {
+                    Ok(opened) if how.truncate => Ok((ino, self.stat(ino)?, opened)),
+                    Ok(opened) => Ok((ino, meta, opened)),
                     Err(error) => {
                         self.forget(ino, 1);
                         Err(error)
@@ -862,15 +1111,13 @@ impl Engine {
             }
             made => made?,
         };
-        let (ino, meta) = self.add(parent, name, meta)?;
-        let node = self.node(ino)?;
+        let (ino, node) = self.add(parent, name, meta)?;
         let mut state = node.state.lock().unwrap();
-        state.opens += 1;
-        state.writers += u32::from(how.write);
         state.known = None;
         state.backing =
             file.map(|file| Arc::new(Backing { data: Data::Plain(file), read: true, write: true }));
-        Ok((ino, meta))
+        let opened = self.opened(ino, &mut state, how.write, direct);
+        Ok((ino, meta, opened))
     }
 
     pub fn make_node(
@@ -886,7 +1133,7 @@ impl Engine {
             rfs::mknodat(self.lower.root(), path, kind, Mode::from_raw_mode(mode), dev)?;
             Ok(None)
         })?;
-        self.add(parent, name, meta)
+        self.add_new(parent, name, meta)
     }
 
     pub fn make_dir(&self, parent: u64, name: &OsStr, mode: u32, owner: Owner) -> io::Result<(u64, Meta)> {
@@ -894,7 +1141,7 @@ impl Engine {
             rfs::mkdirat(self.lower.root(), path, Mode::from_raw_mode(mode))?;
             Ok(None)
         })?;
-        self.add(parent, name, meta)
+        self.add_new(parent, name, meta)
     }
 
     pub fn make_symlink(&self, parent: u64, name: &OsStr, target: &Path, owner: Owner) -> io::Result<(u64, Meta)> {
@@ -902,13 +1149,13 @@ impl Engine {
             rfs::symlinkat(target, self.lower.root(), path)?;
             Ok(None)
         })?;
-        self.add(parent, name, meta)
+        self.add_new(parent, name, meta)
     }
 
     /// Files with several names stay plain: a swap would separate the names.
     pub fn link(&self, ino: u64, parent: u64, name: &OsStr) -> io::Result<(u64, Meta)> {
         let node = self.node(ino)?;
-        let mut state = node.state.lock().unwrap();
+        let mut state = lock(&node)?;
         self.make_plain(ino, &node, &mut state, false)?;
         if state.opens == 0 {
             state.backing = None;
@@ -1027,7 +1274,7 @@ impl Engine {
 
     pub fn set_mode(&self, ino: u64, mode: u32) -> io::Result<()> {
         let node = self.node(ino)?;
-        let mut state = node.state.lock().unwrap();
+        let mut state = lock(&node)?;
         if mode & 0o400 == 0 && !rustix::process::geteuid().is_root() {
             // We could not read the header any more
             self.make_plain(ino, &node, &mut state, false)?;
@@ -1046,7 +1293,7 @@ impl Engine {
 
     pub fn set_owner(&self, ino: u64, uid: Option<u32>, gid: Option<u32>) -> io::Result<()> {
         let node = self.node(ino)?;
-        let state = node.state.lock().unwrap();
+        let state = lock(&node)?;
         let (uid, gid) = (uid.map(rfs::Uid::from_raw), gid.map(rfs::Gid::from_raw));
         self.change(
             ino,
@@ -1058,7 +1305,7 @@ impl Engine {
 
     pub fn set_times(&self, ino: u64, times: &Timestamps) -> io::Result<()> {
         let node = self.node(ino)?;
-        let mut state = node.state.lock().unwrap();
+        let mut state = lock(&node)?;
         let before = self.below(ino, &state)?;
         let checked = before.is_file() && self.is_checked(ino, &before);
         let layout = self.layout(ino, &mut state, &before)?;
@@ -1083,7 +1330,7 @@ impl Engine {
     fn at_path<T>(&self, ino: u64, f: impl FnOnce(&Path) -> io::Result<T>) -> io::Result<T> {
         let node = self.node(ino)?;
         // Not while the file is being swapped
-        let _state = node.state.lock().unwrap();
+        let _state = lock(&node)?;
         let tree = self.tree.read().unwrap();
         f(&tree.path(ino).ok_or_else(stale)?)
     }
@@ -1199,7 +1446,7 @@ mod tests {
             let how = Creation { mode: 0o644, write: true, exclusive: true, truncate: false };
             let (ino, _) = self.engine.create(ROOT, name.as_ref(), how, me()).unwrap();
             self.engine.write(ino, content, 0).unwrap();
-            self.engine.close(ino, true);
+            self.engine.close(ino, true).unwrap();
             ino
         }
 
@@ -1219,7 +1466,7 @@ mod tests {
         fn get(&self, ino: u64) -> Vec<u8> {
             self.engine.open(ino, false, false).unwrap();
             let out = self.read_open(ino);
-            self.engine.close(ino, false);
+            self.engine.close(ino, false).unwrap();
             out
         }
 
@@ -1309,7 +1556,7 @@ mod tests {
         m.engine.write(ino, b"HELLO", 200_000).unwrap();
         content[200_000..200_005].copy_from_slice(b"HELLO");
         assert!(m.read_open(ino) == content);
-        m.engine.close(ino, true);
+        m.engine.close(ino, true).unwrap();
         assert!(!m.is_compressed("file"));
         assert!(m.raw("file") == content);
         assert!(m.get(ino) == content);
@@ -1324,7 +1571,7 @@ mod tests {
         m.engine.open(ino, true, true).unwrap();
         assert_eq!(m.engine.stat(ino).unwrap().size, 0);
         m.engine.write(ino, b"new", 0).unwrap();
-        m.engine.close(ino, true);
+        m.engine.close(ino, true).unwrap();
         assert_eq!(m.raw("file"), b"new");
         assert_eq!(m.get(ino), b"new");
     }
@@ -1353,11 +1600,11 @@ mod tests {
         assert!(m.read_open(ino) == content);
         m.engine.open(ino, true, false).unwrap();
         m.engine.write(ino, b"HELLO", 0).unwrap();
-        m.engine.close(ino, true);
+        m.engine.close(ino, true).unwrap();
         content[..5].copy_from_slice(b"HELLO");
         assert!(m.read_open(ino) == content);
         assert_eq!(m.compress(ino), Outcome::InUse);
-        m.engine.close(ino, false);
+        m.engine.close(ino, false).unwrap();
         assert_eq!(m.compress(ino), Outcome::Compressed);
     }
 
@@ -1371,7 +1618,7 @@ mod tests {
             if calls == 2 {
                 m.engine.open(ino, true, false).unwrap();
                 m.engine.write(ino, b"HELLO", 0).unwrap();
-                m.engine.close(ino, true);
+                m.engine.close(ino, true).unwrap();
             }
             true
         });
@@ -1401,8 +1648,8 @@ mod tests {
         m.engine.write(ino, b"HELLO", 0).unwrap();
         content[..5].copy_from_slice(b"HELLO");
         assert!(m.read_open(ino) == content);
-        m.engine.close(ino, true);
-        m.engine.close(ino, false);
+        m.engine.close(ino, true).unwrap();
+        m.engine.close(ino, false).unwrap();
         assert!(m.get(ino) == content);
     }
 
@@ -1476,7 +1723,7 @@ mod tests {
         fs::set_permissions(m.dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
         result.unwrap();
         m.engine.write(ino, b"HELLO", 0).unwrap();
-        m.engine.close(ino, true);
+        m.engine.close(ino, true).unwrap();
         content[..5].copy_from_slice(b"HELLO");
         assert!(m.get(ino) == content);
         assert!(m.raw("file") == content);
@@ -1514,7 +1761,7 @@ mod tests {
         assert_eq!(m.find("link"), ino);
         m.engine.open(ino, true, false).unwrap();
         m.engine.write(ino, b"HELLO", 0).unwrap();
-        m.engine.close(ino, true);
+        m.engine.close(ino, true).unwrap();
         content[..5].copy_from_slice(b"HELLO");
         assert!(m.raw("file") == content);
         assert!(m.raw("link") == content, "still the same file");
@@ -1554,6 +1801,187 @@ mod tests {
         }
     }
 
+    fn waits<T>(result: io::Result<T>) -> bool {
+        result.is_err_and(|error| error.kind() == io::ErrorKind::WouldBlock)
+    }
+
+    #[test]
+    fn quick_work_changes_nothing_if_it_would_wait() {
+        let m = new();
+        let content = text(500_000);
+        let ino = m.put_compressed("file", &content);
+        assert!(waits(quickly(|| m.engine.open(ino, true, false))));
+        assert!(waits(quickly(|| m.engine.open(ino, false, true))));
+        assert!(waits(quickly(|| m.engine.truncate(ino, 10))));
+        assert!(waits(quickly(|| m.engine.link(ino, ROOT, "other".as_ref()))));
+        assert!(m.is_compressed("file"));
+        assert!(m.engine.lookup(ROOT, "other".as_ref()).is_err());
+        assert!(m.get(ino) == content);
+        // Reading a compressed file waits only the first time
+        quickly(|| m.engine.open(ino, false, false)).unwrap();
+        let mut buf = vec![0; 1000];
+        let at = format::CHUNK as u64;
+        let first = quickly(|| m.engine.read(ino, &mut buf, at));
+        assert!(waits(first));
+        assert_eq!(m.engine.read(ino, &mut buf, at).unwrap(), 1000);
+        assert_eq!(quickly(|| m.engine.read(ino, &mut buf, at)).unwrap(), 1000);
+        assert!(buf[..] == content[at as usize..][..1000]);
+        quickly(|| m.engine.close(ino, false)).unwrap();
+        assert!(m.is_compressed("file"));
+    }
+
+    #[test]
+    fn quick_work_does_not_wait_for_a_busy_file() {
+        let m = new();
+        let ino = m.put("file", b"abc");
+        let node = m.engine.node(ino).unwrap();
+        let busy = node.state.lock().unwrap();
+        assert!(waits(quickly(|| m.engine.stat(ino))));
+        assert!(waits(quickly(|| m.engine.lookup(ROOT, "file".as_ref()))));
+        assert!(waits(quickly(|| m.engine.open(ino, false, false))));
+        drop(busy);
+        assert_eq!(quickly(|| m.engine.stat(ino)).unwrap().size, 3);
+        // The lookup that failed must not count
+        m.engine.unlink(ROOT, "file".as_ref()).unwrap();
+        m.engine.forget(ino, 1);
+        assert!(m.engine.node(ino).is_err());
+    }
+
+    #[test]
+    fn quick_reads_of_plain_files_are_complete() {
+        let m = new();
+        let content = random(300_000);
+        let ino = m.put("file", &content);
+        m.engine.open(ino, false, false).unwrap();
+        let mut buf = vec![0; 200_000];
+        for (at, want) in [(0, 200_000), (200_000, 100_000), (300_000, 0), (400_000, 0)] {
+            assert_eq!(quickly(|| m.engine.read(ino, &mut buf, at)).unwrap(), want);
+            assert!(buf[..want] == content[(at as usize).min(300_000)..][..want]);
+        }
+        m.engine.close(ino, false).unwrap();
+    }
+
+    /// Opens a file directly, returns whether it is and how often a new handle was made.
+    fn open_direct(m: &Mount, ino: u64, write: bool) -> (bool, u32) {
+        let made = Cell::new(0);
+        let opened = m.engine.open_with(ino, write, false, &|_| {
+            made.set(made.get() + 1);
+            Some(Arc::new("handle"))
+        });
+        (opened.unwrap().direct.is_some(), made.get())
+    }
+
+    #[test]
+    fn all_opens_of_a_file_are_direct_or_none() {
+        let m = new();
+        let ino = m.put("file", &text(500_000));
+        assert_eq!(open_direct(&m, ino, false), (true, 1));
+        assert_eq!(open_direct(&m, ino, true), (true, 0), "the same handle");
+        m.engine.close(ino, false).unwrap();
+        m.engine.close(ino, true).unwrap();
+        m.compress(ino);
+        assert_eq!(open_direct(&m, ino, false), (false, 0), "not a compressed file");
+        assert_eq!(open_direct(&m, ino, true), (false, 0), "unpacked, but the first one still reads through us");
+        m.engine.close(ino, false).unwrap();
+        m.engine.close(ino, true).unwrap();
+        assert_eq!(open_direct(&m, ino, true), (true, 1));
+        m.engine.close(ino, true).unwrap();
+    }
+
+    #[test]
+    fn direct_file_is_not_swapped() {
+        let m = new();
+        let content = text(500_000);
+        let ino = m.put("file", &content);
+        let mut opened = false;
+        let outcome = m.engine.compress(ino, &mut || {
+            if !opened {
+                assert!(open_direct(&m, ino, false).0);
+                opened = true;
+            }
+            true
+        });
+        assert_eq!(outcome.unwrap(), Outcome::InUse);
+        assert!(m.raw("file") == content);
+        assert_eq!(m.engine.waiting(), 0);
+        m.engine.close(ino, false).unwrap();
+        assert_eq!(m.engine.waiting(), 1, "tried again later");
+        assert_eq!(m.compress(ino), Outcome::Compressed);
+    }
+
+    #[test]
+    fn wraps_only_when_nobody_has_the_file_open() {
+        let m = new();
+        m.put_compressed("original", &text(500_000));
+        let ours = m.raw("original");
+        let ino = m.put("copy", b"");
+        m.engine.open(ino, false, false).unwrap();
+        m.engine.open(ino, true, false).unwrap();
+        m.engine.write(ino, &ours, 0).unwrap();
+        m.engine.close(ino, true).unwrap();
+        assert!(m.raw("copy") == ours, "the reader has it open");
+        assert_eq!(m.engine.stat(ino).unwrap().size, ours.len() as u64);
+        assert!(m.read_open(ino) == ours);
+        assert!(waits(quickly(|| m.engine.close(ino, false))));
+        m.engine.close(ino, false).unwrap();
+        assert!(m.raw("copy") != ours);
+        assert!(m.get(ino) == ours);
+    }
+
+    #[test]
+    fn copies_between_files() {
+        let m = new();
+        let content = text(700_000);
+        for compressed in [false, true] {
+            let from = m.put(&format!("from {compressed}"), &content);
+            if compressed {
+                m.compress(from);
+            }
+            let to = m.put(&format!("to {compressed}"), b"abcdef");
+            m.engine.open(from, false, false).unwrap();
+            m.engine.open(to, true, false).unwrap();
+            let mut done = 0;
+            loop {
+                match m.engine.copy(from, 1000 + done, to, 3 + done, 1 << 30).unwrap() {
+                    0 => break,
+                    n => done += n,
+                }
+            }
+            assert_eq!(done, 699_000);
+            m.engine.close(from, false).unwrap();
+            m.engine.close(to, true).unwrap();
+            let got = m.get(to);
+            assert!(got[..3] == *b"abc" && got[3..] == content[1000..]);
+            assert_eq!(m.compress(to), Outcome::Compressed, "the copy is a written file");
+        }
+    }
+
+    #[test]
+    fn tells_when_a_file_was_swapped() {
+        let m = new();
+        let told = Arc::new(Mutex::new(Vec::new()));
+        let list = told.clone();
+        m.engine.when_swapped(move |ino| list.lock().unwrap().push(ino));
+        let ino = m.put_compressed("file", &text(500_000));
+        let other = m.put("random", &random(100_000));
+        m.compress(other);
+        assert_eq!(*told.lock().unwrap(), [ino]);
+    }
+
+    #[test]
+    fn changed_program_loses_its_rights() {
+        let m = new();
+        if !m.supports_permissions() {
+            return;
+        }
+        let ino = m.put("file", b"abc");
+        for (before, after) in [(0o4755, 0o755), (0o6755, 0o755), (0o2745, 0o2745), (0o644, 0o644)] {
+            m.engine.set_mode(ino, before).unwrap();
+            m.engine.drop_rights(ino).unwrap();
+            assert_eq!(m.engine.stat(ino).unwrap().mode & 0o7777, after);
+        }
+    }
+
     #[test]
     fn small_and_incompressible_files_stay() {
         let m = new();
@@ -1579,7 +2007,7 @@ mod tests {
         assert_eq!(m.engine.waiting(), 0, "the list says it was checked");
         m.engine.open(ino, true, true).unwrap();
         m.engine.write(ino, &text(300_000), 0).unwrap();
-        m.engine.close(ino, true);
+        m.engine.close(ino, true).unwrap();
         assert_eq!(m.engine.waiting(), 1);
         assert_eq!(m.compress(ino), Outcome::Compressed);
     }
@@ -1589,7 +2017,7 @@ mod tests {
         let time = m.engine.stat(ino).unwrap().mtime;
         m.engine.open(ino, true, false).unwrap();
         m.engine.write(ino, content, 0).unwrap();
-        m.engine.close(ino, true);
+        m.engine.close(ino, true).unwrap();
         m.engine.set_times(ino, &times(None, Some(time))).unwrap();
         assert_eq!(m.engine.stat(ino).unwrap().mtime, time);
     }
@@ -1646,7 +2074,7 @@ mod tests {
         assert_eq!(m.engine.waiting(), 1);
         m.engine.open(ino, false, false).unwrap();
         assert_eq!(m.engine.waiting(), 0, "not while it is open");
-        m.engine.close(ino, false);
+        m.engine.close(ino, false).unwrap();
         assert_eq!(m.engine.waiting(), 1);
         m.compress(ino);
         m.get(ino);
@@ -1661,7 +2089,7 @@ mod tests {
         for want in [20, 80, 320, 1280, 5120, 5120] {
             m.compress(ino);
             m.engine.open(ino, true, false).unwrap();
-            m.engine.close(ino, true);
+            m.engine.close(ino, true).unwrap();
             assert_eq!(m.engine.delay(ino), Duration::from_secs(want));
         }
     }
@@ -1677,7 +2105,7 @@ mod tests {
         assert_eq!(m.list("compressed"), ["a", "b"]);
         assert_eq!(m.list("checked"), ["r"]);
         m.engine.open(b, true, false).unwrap();
-        m.engine.close(b, true);
+        m.engine.close(b, true).unwrap();
         assert_eq!(m.list("compressed"), ["a"]);
     }
 
@@ -1760,8 +2188,8 @@ mod tests {
         m.engine.write(ino, b"HELLO", 0).unwrap();
         content[..5].copy_from_slice(b"HELLO");
         assert!(m.read_open(ino) == content);
-        m.engine.close(ino, true);
-        m.engine.close(ino, false);
+        m.engine.close(ino, true).unwrap();
+        m.engine.close(ino, false).unwrap();
         assert_eq!(m.engine.waiting(), 0);
         assert_eq!(m.list("compressed"), Vec::<String>::new());
         let left: Vec<_> = fs::read_dir(m.dir.path()).unwrap().map(|e| e.unwrap().file_name()).collect();
@@ -1779,7 +2207,7 @@ mod tests {
         m.engine.open(ino, false, false).unwrap();
         let error = m.engine.read(ino, &mut [0; 100], 0).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::InvalidData);
-        m.engine.close(ino, false);
+        m.engine.close(ino, false).unwrap();
         // It must not be replaced by half of its content
         assert!(m.engine.open(ino, true, false).is_err());
         assert!(m.is_compressed("file"));
@@ -1791,7 +2219,7 @@ mod tests {
         let ino = m.put_compressed("file", &text(500_000));
         m.compress(m.put("random", &random(300_000)));
         m.engine.open(ino, true, false).unwrap();
-        m.engine.close(ino, true);
+        m.engine.close(ino, true).unwrap();
         m.engine.save_lists();
         let mut names: Vec<_> = fs::read_dir(m.dir.path().join(".squzefs"))
             .unwrap()

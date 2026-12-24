@@ -18,6 +18,8 @@ pub type Time = (i64, u32);
 /// The folder with our lists and temporary files in each folder
 pub const HIDDEN: &str = ".squzefs";
 const TEMP: &str = "tmp-";
+/// What `statfs` says of a FUSE filesystem
+const FUSE: u32 = 0x6573_5546;
 
 /// What `stat` says, with the same types on all processors
 #[derive(Clone, Copy, Debug)]
@@ -64,6 +66,25 @@ impl Meta {
             atime: (s.st_atime as i64, s.st_atime_nsec as u32),
             mtime: (s.st_mtime as i64, s.st_mtime_nsec as u32),
             ctime: (s.st_ctime as i64, s.st_ctime_nsec as u32),
+        }
+    }
+
+    /// Of a file that does not exist
+    pub fn nothing() -> Meta {
+        Meta {
+            dev: 0,
+            ino: 0,
+            mode: FileType::RegularFile.as_raw_mode(),
+            nlink: 0,
+            uid: 0,
+            gid: 0,
+            rdev: 0,
+            size: 0,
+            blocks: 0,
+            blksize: 0,
+            atime: (0, 0),
+            mtime: (0, 0),
+            ctime: (0, 0),
         }
     }
 
@@ -161,6 +182,30 @@ impl Lower {
     /// Whether `a` and `A` are the same file
     pub fn case_insensitive(&self) -> bool {
         self.case_insensitive
+    }
+
+    fn is_one_of(&self, kinds: &[u32]) -> bool {
+        // The type of the number differs between processors
+        fs::fstatfs(&self.root).is_ok_and(|s| kinds.contains(&(s.f_type as u32)))
+    }
+
+    /// Filesystems that write data to a server when a file is closed, and can fail then
+    pub fn closing_can_fail(&self) -> bool {
+        const NFS: u32 = 0x6969;
+        const SMB: u32 = 0x517b;
+        const SMB2: u32 = 0xfe53_4d42;
+        const CIFS: u32 = 0xff53_4d42;
+        const CEPH: u32 = 0x00c3_6400;
+        const AFS: u32 = 0x5346_414f;
+        const V9FS: u32 = 0x0102_1997;
+        self.is_one_of(&[NFS, SMB, SMB2, CIFS, CEPH, AFS, V9FS, FUSE])
+    }
+
+    /// Whether the filesystem is itself a layer over another one
+    pub fn is_layer(&self) -> bool {
+        const OVERLAY: u32 = 0x794c_7630;
+        const ECRYPTFS: u32 = 0xf15f;
+        self.is_one_of(&[OVERLAY, ECRYPTFS, FUSE])
     }
 
     pub fn is_hidden(&self, name: &OsStr) -> bool {

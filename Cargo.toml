@@ -10,7 +10,7 @@ clap = { version = "4", features = ["derive"] }
 fuser = "0.23"
 libc = "0.2"
 log = "0.4"
-rustix = { version = "1", features = ["fs", "process", "stdio", "thread", "time"] }
+rustix = { version = "1", features = ["fs", "pipe", "process", "stdio", "thread", "time"] }
 zstd = "0.14"
 
 [dev-dependencies]

@@ -1,10 +1,13 @@
+pub mod direct;
 pub mod engine;
 pub mod format;
 pub mod fs;
+pub mod helpers;
 pub mod idle;
 pub mod index;
 pub mod logging;
 pub mod lower;
+pub mod pace;
 pub mod policy;
 pub mod queue;
 pub mod tools;

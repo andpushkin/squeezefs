@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use squeezefs::engine::{Engine, Options, Outcome};
 use squeezefs::format;
-use squeezefs::fs::{Squeeze, mount_config};
+use squeezefs::fs::{Wishes, mount};
 use squeezefs::lower::Lower;
 use tempfile::TempDir;
 
@@ -57,8 +57,7 @@ impl Mount {
             lower.is_ok()
         });
         let engine = Arc::new(Engine::new(lower.unwrap(), options));
-        let config = mount_config(source, false);
-        let session = fuser::spawn_mount(Squeeze::new(engine.clone()), mountpoint, &config).unwrap();
+        let session = mount(engine.clone(), source, mountpoint, &Wishes::default()).unwrap().spawn().unwrap();
         Mount {
             engine,
             session: Some(session),

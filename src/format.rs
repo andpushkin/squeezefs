@@ -8,8 +8,9 @@ use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::fs::File;
 use std::io;
+use std::ops::Range;
 use std::os::unix::fs::FileExt;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use zstd::bulk::{Compressor, Decompressor};
@@ -30,6 +31,8 @@ const FOOTER_LEN: usize = 9;
 
 /// Unpacked pieces kept in memory for all open files together (8 MiB)
 const CACHED_CHUNKS: usize = 64;
+/// How many pieces are unpacked before a program asks for them (1 MiB)
+const AHEAD: usize = 8;
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Packed {
@@ -141,9 +144,15 @@ pub struct Reader {
     size: u64,
     /// Where each piece begins in the file, and the end of the last one
     offsets: Vec<u64>,
+    /// The piece after the last one that was read, and up to where pieces were prepared
+    next: AtomicUsize,
+    prepared: AtomicUsize,
 }
 
-type CachedChunk = (u64, usize, Arc<Vec<u8>>);
+/// An unpacked piece. Locked while it is being unpacked, so that others wait for the result.
+type Slot = Arc<Mutex<Option<Arc<Vec<u8>>>>>;
+/// Reader, index of the piece, and the piece. The one that was used last is first.
+type CachedChunk = (u64, usize, Slot);
 static CACHE: Mutex<VecDeque<CachedChunk>> = Mutex::new(VecDeque::new());
 static NEXT_ID: AtomicU64 = AtomicU64::new(0);
 
@@ -187,7 +196,14 @@ impl Reader {
         if offsets[0] != HEADER_LEN as u64 || end != stored - table_len || unpacked != size {
             return Err(damaged("seek table does not match the file"));
         }
-        Ok(Some(Reader { id: NEXT_ID.fetch_add(1, Ordering::Relaxed), file, size, offsets }))
+        Ok(Some(Reader {
+            id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
+            file,
+            size,
+            offsets,
+            next: AtomicUsize::new(0),
+            prepared: AtomicUsize::new(0),
+        }))
     }
 
     pub fn size(&self) -> u64 {
@@ -227,35 +243,90 @@ impl Reader {
         Ok(plain)
     }
 
-    fn cached_chunk(&self, index: usize) -> io::Result<Arc<Vec<u8>>> {
-        {
-            let mut cache = CACHE.lock().unwrap();
-            if let Some(at) = cache.iter().position(|(id, i, _)| (*id, *i) == (self.id, index)) {
-                let hit = cache.remove(at).unwrap();
-                let data = hit.2.clone();
-                cache.push_front(hit);
-                return Ok(data);
-            }
-        }
-        let data = Arc::new(self.unpack_chunk(index)?);
+    /// The place for a piece in the cache. With `add` it is made if there is none.
+    fn slot(&self, index: usize, add: bool) -> Option<Slot> {
         let mut cache = CACHE.lock().unwrap();
+        let known = cache.iter().position(|(id, i, _)| (*id, *i) == (self.id, index));
+        let entry = match known.and_then(|at| cache.remove(at)) {
+            Some(entry) => entry,
+            None if add => (self.id, index, Slot::default()),
+            None => return None,
+        };
+        let slot = entry.2.clone();
         cache.truncate(CACHED_CHUNKS - 1);
-        cache.push_front((self.id, index, data.clone()));
-        Ok(data)
+        cache.push_front(entry);
+        Some(slot)
+    }
+
+    fn cached_chunk(&self, index: usize) -> io::Result<Arc<Vec<u8>>> {
+        let slot = self.slot(index, true).unwrap_or_default();
+        let mut slot = slot.lock().unwrap();
+        if let Some(chunk) = &*slot {
+            return Ok(chunk.clone());
+        }
+        let chunk = Arc::new(self.unpack_chunk(index)?);
+        *slot = Some(chunk.clone());
+        Ok(chunk)
+    }
+
+    /// A piece that is there already
+    fn ready_chunk(&self, index: usize) -> Option<Arc<Vec<u8>>> {
+        self.slot(index, false)?.try_lock().ok()?.clone()
     }
 
     /// Fills the buffer unless the file ends first.
     pub fn read_at(&self, buf: &mut [u8], offset: u64) -> io::Result<usize> {
+        self.read_with(buf, offset, |index| self.cached_chunk(index))
+    }
+
+    /// Fails with `WouldBlock` if something must be unpacked first.
+    pub fn read_ready(&self, buf: &mut [u8], offset: u64) -> io::Result<usize> {
+        self.read_with(buf, offset, |index| self.ready_chunk(index).ok_or(io::ErrorKind::WouldBlock.into()))
+    }
+
+    fn read_with(
+        &self,
+        buf: &mut [u8],
+        offset: u64,
+        chunk: impl Fn(usize) -> io::Result<Arc<Vec<u8>>>,
+    ) -> io::Result<usize> {
         let mut done = 0;
         while done < buf.len() && offset + (done as u64) < self.size {
             let at = offset + done as u64;
-            let chunk = self.cached_chunk((at / CHUNK as u64) as usize)?;
+            let chunk = chunk((at / CHUNK as u64) as usize)?;
             let from = &chunk[(at % CHUNK as u64) as usize..];
             let n = from.len().min(buf.len() - done);
             buf[done..done + n].copy_from_slice(&from[..n]);
             done += n;
         }
         Ok(done)
+    }
+
+    /// The pieces that a program needs soon if it goes on like this. Give each to `prepare`.
+    pub fn ahead(&self, offset: u64, len: usize) -> Range<usize> {
+        if len == 0 || offset >= self.size {
+            return 0..0;
+        }
+        let first = (offset / CHUNK as u64) as usize;
+        let end = ((offset + len as u64).min(self.size).div_ceil(CHUNK as u64)) as usize;
+        let expected = self.next.swap(end, Ordering::Relaxed);
+        // Many programs only look at the beginning of a file
+        let in_order = if first == 0 { end > 1 } else { first == expected || first + 1 == expected };
+        if !in_order || first == 0 {
+            self.prepared.store(0, Ordering::Relaxed);
+        }
+        if !in_order {
+            return 0..0;
+        }
+        let until = (end + AHEAD).min(self.chunks());
+        let from = self.prepared.fetch_max(until, Ordering::Relaxed).max(end);
+        from..until.max(from)
+    }
+
+    /// Unpacks a piece, for later.
+    pub fn prepare(&self, index: usize) {
+        // An error is reported to whoever reads it
+        let _ = self.cached_chunk(index);
     }
 
     fn chunks(&self) -> usize {
@@ -298,6 +369,63 @@ pub fn same_content(src: &File, reader: &Reader, go_on: &mut dyn FnMut() -> bool
 #[cfg(test)]
 mod tests {
     use super::*;
+    // The cache is shared, tests that depend on what is in it must not disturb each other
+    static CACHE_TEST: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn ready_only_if_unpacked_before() {
+        let _alone = CACHE_TEST.lock().unwrap_or_else(|e| e.into_inner());
+        let content = text(4 * CHUNK);
+        let reader = Reader::open(packed(&content)).unwrap().unwrap();
+        let mut buf = vec![0; 1000];
+        let at = CHUNK as u64 + 500;
+        assert_eq!(reader.read_ready(&mut buf, at).unwrap_err().kind(), io::ErrorKind::WouldBlock);
+        reader.prepare(1);
+        assert_eq!(reader.read_ready(&mut buf, at).unwrap(), 1000);
+        assert!(buf[..] == content[at as usize..][..1000]);
+        let across = 2 * CHUNK as u64 - 500;
+        assert_eq!(reader.read_ready(&mut buf, across).unwrap_err().kind(), io::ErrorKind::WouldBlock);
+        assert_eq!(reader.read_ready(&mut buf, 4 * CHUNK as u64).unwrap(), 0, "the end needs nothing");
+    }
+
+    #[test]
+    fn prepares_ahead_only_in_order() {
+        let reader = Reader::open(packed(&text(20 * CHUNK))).unwrap().unwrap();
+        let ahead = |piece: usize, pieces: usize| reader.ahead((piece * CHUNK) as u64, pieces * CHUNK);
+        assert_eq!(reader.ahead(0, 1000), 0..0, "only looks at the beginning");
+        assert_eq!(ahead(1, 1), 2..10);
+        assert_eq!(ahead(2, 1), 10..11, "each piece once");
+        assert_eq!(ahead(3, 2), 11..13);
+        assert_eq!(reader.ahead(5 * CHUNK as u64, 100), 13..14);
+        assert!(reader.ahead(5 * CHUNK as u64 + 100, 100).is_empty(), "small steps in the same piece");
+        assert!(ahead(15, 1).is_empty(), "a jump");
+        assert_eq!(ahead(16, 1), 17..20, "not after the end");
+        assert!(ahead(20, 1).is_empty());
+        assert_eq!(ahead(0, 1).len(), 0);
+        assert_eq!(ahead(0, 2), 2..10, "again from the start");
+    }
+
+    #[test]
+    fn many_threads_read_the_same() {
+        let _alone = CACHE_TEST.lock().unwrap_or_else(|e| e.into_inner());
+        let content = text(30 * CHUNK + 5);
+        let reader = Reader::open(packed(&content)).unwrap().unwrap();
+        std::thread::scope(|scope| {
+            for thread in 0..6 {
+                let (reader, content) = (&reader, &content);
+                scope.spawn(move || {
+                    let mut buf = vec![0; 200_000];
+                    for i in 0..60 {
+                        let at = (i * 77_777 + thread * 31) % content.len();
+                        let n = reader.read_at(&mut buf, at as u64).unwrap();
+                        assert!(buf[..n] == content[at..(at + buf.len()).min(content.len())]);
+                        reader.prepare((i + thread) % 31);
+                    }
+                });
+            }
+        });
+    }
+
     use std::io::{Seek, Write};
     use std::os::unix::fs::MetadataExt;
     use std::process::{Command, Stdio};
