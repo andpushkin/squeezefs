@@ -1,0 +1,494 @@
+//! System calls on the source directory. All paths are relative to it.
+
+use std::ffi::{OsStr, OsString};
+use std::fs::File;
+use std::io;
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::SystemTime;
+
+use rustix::fs::{self, AtFlags, Dir, FileType, FlockOperation, IFlags, Mode, OFlags, XattrFlags};
+use rustix::io::Errno;
+
+/// Seconds and nanoseconds since 1970
+pub type Time = (i64, u32);
+
+/// The folder with our lists and temporary files in each folder
+pub const HIDDEN: &str = ".squzefs";
+const TEMP: &str = "tmp-";
+
+/// What `stat` says, with the same types on all processors
+#[derive(Clone, Copy, Debug)]
+pub struct Meta {
+    pub dev: u64,
+    pub ino: u64,
+    pub mode: u32,
+    pub nlink: u32,
+    pub uid: u32,
+    pub gid: u32,
+    pub rdev: u32,
+    pub size: u64,
+    pub blocks: u64,
+    pub blksize: u32,
+    pub atime: Time,
+    pub mtime: Time,
+    pub ctime: Time,
+}
+
+/// Changes whenever a file changes
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Stamp {
+    dev: u64,
+    ino: u64,
+    size: u64,
+    mtime: Time,
+    ctime: Time,
+}
+
+impl Meta {
+    #[allow(clippy::unnecessary_cast)] // The types differ between processors
+    fn new(s: fs::Stat) -> Meta {
+        Meta {
+            dev: s.st_dev as u64,
+            ino: s.st_ino as u64,
+            mode: s.st_mode as u32,
+            nlink: s.st_nlink as u32,
+            uid: s.st_uid,
+            gid: s.st_gid,
+            rdev: s.st_rdev as u32,
+            size: s.st_size as u64,
+            blocks: s.st_blocks as u64,
+            blksize: s.st_blksize as u32,
+            atime: (s.st_atime as i64, s.st_atime_nsec as u32),
+            mtime: (s.st_mtime as i64, s.st_mtime_nsec as u32),
+            ctime: (s.st_ctime as i64, s.st_ctime_nsec as u32),
+        }
+    }
+
+    pub fn of(file: impl AsFd) -> io::Result<Meta> {
+        Ok(Meta::new(fs::fstat(file)?))
+    }
+
+    pub fn kind(&self) -> FileType {
+        FileType::from_raw_mode(self.mode)
+    }
+
+    pub fn is_file(&self) -> bool {
+        self.kind() == FileType::RegularFile
+    }
+
+    pub fn is_dir(&self) -> bool {
+        self.kind() == FileType::Directory
+    }
+
+    pub fn stamp(&self) -> Stamp {
+        Stamp { dev: self.dev, ino: self.ino, size: self.size, mtime: self.mtime, ctime: self.ctime }
+    }
+}
+
+fn timespec(time: Time) -> fs::Timespec {
+    fs::Timespec { tv_sec: time.0, tv_nsec: time.1 as _ }
+}
+
+pub struct Lower {
+    root: OwnedFd,
+    /// Marks the temporary files of this process
+    run: String,
+    temps: AtomicU64,
+    case_insensitive: bool,
+}
+
+/// A temporary file in the hidden folder of a folder
+pub struct Temp<'a> {
+    pub file: File,
+    lower: &'a Lower,
+    path: PathBuf,
+    moved: bool,
+}
+
+impl Drop for Temp<'_> {
+    fn drop(&mut self) {
+        if !self.moved {
+            let _ = fs::unlinkat(&self.lower.root, &self.path, AtFlags::empty());
+        }
+    }
+}
+
+impl Lower {
+    pub fn open(source: &Path) -> io::Result<Lower> {
+        let root = fs::open(source, OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC, Mode::empty())?;
+        match fs::flock(&root, FlockOperation::NonBlockingLockExclusive) {
+            Err(Errno::WOULDBLOCK) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::ResourceBusy,
+                    format!("{} is already in use by another squeezefs", source.display()),
+                ));
+            }
+            // Some network filesystems cannot lock directories
+            Err(error) => log::warn!("cannot lock {}: {error}", source.display()),
+            Ok(()) => {}
+        }
+        let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default();
+        let mut lower = Lower {
+            root,
+            run: format!("{TEMP}{}-{:x}-", std::process::id(), now.as_nanos()),
+            temps: AtomicU64::new(0),
+            case_insensitive: false,
+        };
+        lower.case_insensitive = lower.probe_case();
+        Ok(lower)
+    }
+
+    fn probe_case(&self) -> bool {
+        let here = Path::new(".");
+        let existed = self.stat(Path::new(HIDDEN)).is_ok();
+        if self.hidden_dir(here).is_err() {
+            return false;
+        }
+        let found = self.stat(Path::new(&HIDDEN.to_uppercase())).is_ok();
+        if !existed {
+            self.remove_hidden(here);
+        }
+        found
+    }
+
+    pub fn root(&self) -> BorrowedFd<'_> {
+        self.root.as_fd()
+    }
+
+    /// Whether `a` and `A` are the same file
+    pub fn case_insensitive(&self) -> bool {
+        self.case_insensitive
+    }
+
+    pub fn is_hidden(&self, name: &OsStr) -> bool {
+        name == HIDDEN || self.case_insensitive && name.eq_ignore_ascii_case(HIDDEN)
+    }
+
+    pub fn stat(&self, path: &Path) -> io::Result<Meta> {
+        Ok(Meta::new(fs::statat(&self.root, path, AtFlags::SYMLINK_NOFOLLOW)?))
+    }
+
+    pub fn open_file(&self, path: &Path, flags: OFlags) -> io::Result<File> {
+        let flags = flags | OFlags::CLOEXEC | OFlags::NOFOLLOW;
+        Ok(fs::openat(&self.root, path, flags, Mode::empty())?.into())
+    }
+
+    /// The names in a folder with their types, without `.` and `..`
+    pub fn list(&self, folder: &Path) -> io::Result<Vec<(OsString, FileType)>> {
+        let mut names = Vec::new();
+        for entry in Dir::new(self.open_file(folder, OFlags::RDONLY | OFlags::DIRECTORY)?)? {
+            let entry = entry?;
+            let name = entry.file_name().to_bytes();
+            if name != b"." && name != b".." {
+                names.push((OsString::from_vec(name.to_vec()), entry.file_type()));
+            }
+        }
+        Ok(names)
+    }
+
+    fn keep_times<T>(&self, folder: &Path, change: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
+        let before = self.stat(folder)?;
+        let result = change()?;
+        let times = fs::Timestamps {
+            last_access: timespec(before.atime),
+            last_modification: timespec(before.mtime),
+        };
+        // Only the owner may do this. The content is right without it.
+        let _ = fs::utimensat(&self.root, folder, &times, AtFlags::SYMLINK_NOFOLLOW);
+        Ok(result)
+    }
+
+    /// Creates the hidden folder of a folder if needed.
+    pub fn hidden_dir(&self, folder: &Path) -> io::Result<()> {
+        let path = folder.join(HIDDEN);
+        if self.stat(&path).is_ok_and(|meta| meta.is_dir()) {
+            return Ok(());
+        }
+        self.keep_times(folder, || Ok(fs::mkdirat(&self.root, &path, Mode::RWXU)?))
+    }
+
+    /// A new file in the hidden folder of a folder, which must exist
+    pub fn temp(&self, folder: &Path) -> io::Result<Temp<'_>> {
+        let number = self.temps.fetch_add(1, Ordering::Relaxed);
+        let path = folder.join(HIDDEN).join(format!("{}{number}", self.run));
+        let flags = OFlags::RDWR | OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC;
+        let file = fs::openat(&self.root, &path, flags, Mode::RUSR | Mode::WUSR)?.into();
+        Ok(Temp { file, lower: self, path, moved: false })
+    }
+
+    /// Puts a temporary file in the place of another file. The folder keeps its times.
+    pub fn swap_in(&self, mut temp: Temp, path: &Path) -> io::Result<File> {
+        self.keep_times(parent(path), || Ok(fs::renameat(&self.root, &temp.path, &self.root, path)?))?;
+        temp.moved = true;
+        Ok(temp.file.try_clone()?)
+    }
+
+    /// Makes changes of names in a folder durable.
+    pub fn sync_folder(&self, folder: &Path) -> io::Result<()> {
+        match fs::fsync(self.open_file(folder, OFlags::RDONLY | OFlags::DIRECTORY)?) {
+            // Not every filesystem can sync a folder
+            Err(Errno::INVAL | Errno::OPNOTSUPP) => Ok(()),
+            result => Ok(result?),
+        }
+    }
+
+    /// Removes temporary files that earlier runs left behind.
+    pub fn clean_hidden(&self, folder: &Path) {
+        let hidden = folder.join(HIDDEN);
+        for (name, _) in self.list(&hidden).unwrap_or_default() {
+            let name_bytes = name.as_bytes();
+            if name_bytes.starts_with(TEMP.as_bytes()) && !name_bytes.starts_with(self.run.as_bytes()) {
+                let _ = fs::unlinkat(&self.root, hidden.join(name), AtFlags::empty());
+            }
+        }
+    }
+
+    /// Removes the hidden folder and everything in it.
+    pub fn remove_hidden(&self, folder: &Path) {
+        let hidden = folder.join(HIDDEN);
+        let Ok(names) = self.list(&hidden) else { return };
+        for (name, _) in names {
+            let _ = fs::unlinkat(&self.root, hidden.join(name), AtFlags::empty());
+        }
+        let _ = self.keep_times(folder, || Ok(fs::unlinkat(&self.root, &hidden, AtFlags::REMOVEDIR)?));
+    }
+
+    /// Removes the given lists, and the hidden folder if nothing else is in it.
+    pub fn remove_lists(&self, folder: &Path, lists: &[&str]) {
+        let hidden = folder.join(HIDDEN);
+        for list in lists {
+            let _ = fs::unlinkat(&self.root, hidden.join(list), AtFlags::empty());
+        }
+        let _ = self.keep_times(folder, || Ok(fs::unlinkat(&self.root, &hidden, AtFlags::REMOVEDIR)?));
+    }
+
+    /// Before a folder is removed: it counts as empty if only the hidden folder is left.
+    pub fn remove_hidden_if_alone(&self, folder: &Path) -> io::Result<()> {
+        if self.list(folder)?.iter().all(|(name, _)| self.is_hidden(name)) {
+            self.remove_hidden(folder);
+        }
+        Ok(())
+    }
+
+    // Extended attributes have no calls relative to a directory, /proc leads there
+
+    fn proc_path(&self, path: &Path) -> PathBuf {
+        PathBuf::from(format!("/proc/self/fd/{}", self.root.as_raw_fd())).join(path)
+    }
+
+    pub fn get_xattr(&self, path: &Path, name: &OsStr) -> io::Result<Vec<u8>> {
+        let path = self.proc_path(path);
+        with_growing_buffer(|buf| fs::lgetxattr(&path, name, buf))
+    }
+
+    pub fn list_xattrs(&self, path: &Path) -> io::Result<Vec<u8>> {
+        let path = self.proc_path(path);
+        with_growing_buffer(|buf| fs::llistxattr(&path, buf))
+    }
+
+    pub fn set_xattr(&self, path: &Path, name: &OsStr, value: &[u8], flags: u32) -> io::Result<()> {
+        let flags = XattrFlags::from_bits_retain(flags);
+        Ok(fs::lsetxattr(self.proc_path(path), name, value, flags)?)
+    }
+
+    pub fn remove_xattr(&self, path: &Path, name: &OsStr) -> io::Result<()> {
+        Ok(fs::lremovexattr(self.proc_path(path), name)?)
+    }
+}
+
+/// The folder of a relative path
+pub fn parent(path: &Path) -> &Path {
+    match path.parent() {
+        Some(parent) if parent != Path::new("") => parent,
+        _ => Path::new("."),
+    }
+}
+
+fn with_growing_buffer(mut read: impl FnMut(&mut [u8]) -> rustix::io::Result<usize>) -> io::Result<Vec<u8>> {
+    let mut buf = vec![0; 1024];
+    loop {
+        match read(&mut buf) {
+            Ok(len) => {
+                buf.truncate(len);
+                return Ok(buf);
+            }
+            // 64 KiB is the largest the kernel allows
+            Err(Errno::RANGE) if buf.len() < 65536 => buf.resize(buf.len() * 8, 0),
+            Err(error) => return Err(error.into()),
+        }
+    }
+}
+
+fn xattrs(file: &File) -> io::Result<Vec<(OsString, Vec<u8>)>> {
+    let names = match with_growing_buffer(|buf| fs::flistxattr(file, buf)) {
+        Ok(names) => names,
+        Err(error) if Errno::from_io_error(&error) == Some(Errno::OPNOTSUPP) => return Ok(Vec::new()),
+        Err(error) => return Err(error),
+    };
+    names
+        .split(|byte| *byte == 0)
+        .filter(|name| !name.is_empty())
+        .map(|name| {
+            let name = OsStr::from_bytes(name);
+            let value = with_growing_buffer(|buf| fs::fgetxattr(file, name, buf))?;
+            Ok((name.to_owned(), value))
+        })
+        .collect()
+}
+
+/// Copies owner, attributes, permissions and times. Fails if one of them cannot be kept.
+pub fn copy_metadata(from: &File, to: &File) -> io::Result<()> {
+    let (want, have) = (Meta::of(from)?, Meta::of(to)?);
+    if (want.uid, want.gid) != (have.uid, have.gid) {
+        fs::fchown(to, Some(fs::Uid::from_raw(want.uid)), Some(fs::Gid::from_raw(want.gid)))?;
+    }
+    let (wanted, existing) = (xattrs(from)?, xattrs(to)?);
+    for (name, _) in &existing {
+        if !wanted.iter().any(|(wanted, _)| wanted == name) {
+            fs::fremovexattr(to, name.as_os_str())?;
+        }
+    }
+    for entry in wanted.iter().filter(|entry| !existing.contains(entry)) {
+        let (name, value) = entry;
+        if name == "security.ima" || name == "security.evm" {
+            // A signature of the content, it would be wrong for the compressed file
+            return Err(io::ErrorKind::Unsupported.into());
+        }
+        fs::fsetxattr(to, name.as_os_str(), value, XattrFlags::empty())?;
+    }
+    if want.mode != Meta::of(to)?.mode {
+        fs::fchmod(to, Mode::from_raw_mode(want.mode & 0o7777))?;
+    }
+    let times =
+        fs::Timestamps { last_access: timespec(want.atime), last_modification: timespec(want.mtime) };
+    Ok(fs::futimens(to, &times)?)
+}
+
+/// Whether the file has no flags that a copy would lose or that forbid replacing it
+pub fn can_be_replaced(file: &File) -> bool {
+    let keep = IFlags::IMMUTABLE | IFlags::APPEND | IFlags::NOCOW;
+    // Most filesystems have no flags at all
+    fs::ioctl_getflags(file).map_or(true, |flags| !flags.intersects(keep))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_dir;
+    use std::fs;
+    use std::io::Write;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    use std::time::{Duration, SystemTime};
+
+    fn old() -> SystemTime {
+        SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000_000)
+    }
+
+    fn age(path: &Path) {
+        File::open(path).unwrap().set_modified(old()).unwrap();
+    }
+
+    #[test]
+    fn swap_keeps_parent_times() {
+        let dir = test_dir();
+        let sub = dir.path().join("sub");
+        fs::create_dir(&sub).unwrap();
+        fs::write(sub.join("file"), "before").unwrap();
+        age(&sub);
+        let lower = Lower::open(dir.path()).unwrap();
+        lower.hidden_dir(Path::new("sub")).unwrap();
+        let temp = lower.temp(Path::new("sub")).unwrap();
+        (&temp.file).write_all(b"after").unwrap();
+        assert_eq!(fs::read(sub.join("file")).unwrap(), b"before");
+        lower.swap_in(temp, Path::new("sub/file")).unwrap();
+        assert_eq!(fs::read(sub.join("file")).unwrap(), b"after");
+        assert_eq!(fs::metadata(&sub).unwrap().modified().unwrap(), old());
+        assert_eq!(fs::read_dir(sub.join(HIDDEN)).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn dropped_temp_file_disappears() {
+        let dir = test_dir();
+        let lower = Lower::open(dir.path()).unwrap();
+        lower.hidden_dir(Path::new(".")).unwrap();
+        let temp = lower.temp(Path::new(".")).unwrap();
+        assert_eq!(fs::read_dir(dir.path().join(HIDDEN)).unwrap().count(), 1);
+        drop(temp);
+        assert_eq!(fs::read_dir(dir.path().join(HIDDEN)).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn second_open_is_refused() {
+        let dir = test_dir();
+        let first = Lower::open(dir.path()).unwrap();
+        let error = Lower::open(dir.path()).err().expect("two at once");
+        assert_eq!(error.kind(), io::ErrorKind::ResourceBusy);
+        drop(first);
+        Lower::open(dir.path()).unwrap();
+    }
+
+    #[test]
+    fn leftover_temp_files_are_removed() {
+        let dir = test_dir();
+        let hidden = dir.path().join(HIDDEN);
+        fs::create_dir(&hidden).unwrap();
+        fs::write(hidden.join("tmp-1-1"), "from a crash").unwrap();
+        fs::write(hidden.join("compressed"), "list").unwrap();
+        let lower = Lower::open(dir.path()).unwrap();
+        let mine = lower.temp(Path::new(".")).unwrap();
+        lower.clean_hidden(Path::new("."));
+        assert!(!hidden.join("tmp-1-1").exists());
+        assert!(hidden.join("compressed").exists());
+        assert_eq!(fs::read_dir(&hidden).unwrap().count(), 2, "the temporary file in use stays");
+        drop(mine);
+    }
+
+    #[test]
+    fn metadata_is_copied() {
+        let dir = test_dir();
+        let (from, to) = (dir.path().join("from"), dir.path().join("to"));
+        fs::write(&from, "x").unwrap();
+        fs::write(&to, "y").unwrap();
+        // FAT has no permissions, then there is nothing to copy
+        let _ = fs::set_permissions(&from, fs::Permissions::from_mode(0o4751));
+        let lower = Lower::open(dir.path()).unwrap();
+        let has_xattrs = lower.set_xattr(Path::new("from"), "user.color".as_ref(), b"red", 0).is_ok();
+        let _ = lower.set_xattr(Path::new("to"), "user.extra".as_ref(), b"1", 0);
+        age(&from);
+        let (from, to) = (File::open(from).unwrap(), File::options().write(true).open(to).unwrap());
+        copy_metadata(&from, &to).unwrap();
+        let (a, b) = (from.metadata().unwrap(), to.metadata().unwrap());
+        assert_eq!((a.mode(), a.uid(), a.gid(), a.mtime()), (b.mode(), b.uid(), b.gid(), b.mtime()));
+        if has_xattrs {
+            assert_eq!(lower.get_xattr(Path::new("to"), "user.color".as_ref()).unwrap(), b"red");
+            assert!(lower.get_xattr(Path::new("to"), "user.extra".as_ref()).is_err());
+        }
+    }
+
+    #[test]
+    fn hidden_folder_goes_with_its_folder() {
+        let dir = test_dir();
+        for name in ["empty", "full"] {
+            fs::create_dir_all(dir.path().join(name).join(HIDDEN)).unwrap();
+            fs::write(dir.path().join(name).join(HIDDEN).join("compressed"), "list").unwrap();
+        }
+        fs::write(dir.path().join("full/file"), "x").unwrap();
+        let lower = Lower::open(dir.path()).unwrap();
+        lower.remove_hidden_if_alone(Path::new("empty")).unwrap();
+        lower.remove_hidden_if_alone(Path::new("full")).unwrap();
+        fs::remove_dir(dir.path().join("empty")).unwrap();
+        assert!(dir.path().join("full").join(HIDDEN).join("compressed").exists());
+    }
+
+    #[test]
+    fn case_probe_leaves_nothing() {
+        let dir = test_dir();
+        let lower = Lower::open(dir.path()).unwrap();
+        fs::write(dir.path().join("name"), "x").unwrap();
+        assert_eq!(lower.case_insensitive(), dir.path().join("NAME").exists());
+        assert!(!dir.path().join(HIDDEN).exists());
+    }
+}

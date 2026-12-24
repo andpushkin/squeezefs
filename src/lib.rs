@@ -1,3 +1,14 @@
 pub mod format;
 pub mod idle;
+pub mod index;
+pub mod lower;
 pub mod policy;
+
+/// A temporary directory on the filesystem that `SQUEEZEFS_TEST_DIR` chooses
+#[cfg(test)]
+fn test_dir() -> tempfile::TempDir {
+    match std::env::var_os("SQUEEZEFS_TEST_DIR") {
+        Some(base) => tempfile::tempdir_in(base).unwrap(),
+        None => tempfile::tempdir().unwrap(),
+    }
+}
