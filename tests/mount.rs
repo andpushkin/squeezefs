@@ -130,7 +130,9 @@ fn hidden_folder_does_not_keep_folders_alive() {
     fs::remove_dir(m.at("a")).unwrap();
     assert!(!m.below("a").exists());
     // A folder can be renamed over an empty one
-    assert_eq!(fs::rename(m.at("c"), m.at("b")).unwrap_err().kind(), ErrorKind::DirectoryNotEmpty);
+    let error = fs::rename(m.at("c"), m.at("b")).unwrap_err().kind();
+    // xfs says it the other way, POSIX allows both
+    assert!(matches!(error, ErrorKind::DirectoryNotEmpty | ErrorKind::AlreadyExists), "{error:?}");
     fs::remove_file(m.at("b/file")).unwrap();
     fs::rename(m.at("c"), m.at("b")).unwrap();
     assert!(fs::read(m.at("b/file")).unwrap() == text(500_000));

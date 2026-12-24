@@ -150,8 +150,8 @@ packaging/build.sh                # all packages for this processor, uses docker
 packaging/test.sh                 # installs and uses them on several distributions
 ```
 
-The tests pass on ext4, btrfs, vfat, tmpfs and overlay. `any-fs.sh` also knows
-xfs, f2fs and exfat, which were not available where it was written.
+CI runs them on ext4, btrfs, xfs, f2fs, vfat, exfat, tmpfs and overlay, on x86-64
+and arm64. `any-fs.sh` leaves out what your machine cannot make.
 
 [The design](docs/superpowers/specs/2026-12-24-squeezefs-design.md) and
 [what makes it fast](docs/superpowers/specs/2026-12-24-speed-design.md) have the

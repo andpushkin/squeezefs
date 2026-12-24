@@ -2598,7 +2598,13 @@ mod tests {
         m.settle();
         assert!(m.is_complete("folder"));
 
-        rename(&m, ROOT, "plain", folder, "c", RenameFlags::EXCHANGE);
+        match m.engine.rename(ROOT, "plain".as_ref(), folder, "c".as_ref(), RenameFlags::EXCHANGE) {
+            Err(error) if is(&error, &[Errno::INVAL]) => {
+                skip("cannot exchange files here");
+                return;
+            }
+            result => result.unwrap(),
+        }
         assert!(!m.is_complete("."));
         assert!(m.is_complete("folder"), "a plain file changes nothing");
         m = m.after_crash();
