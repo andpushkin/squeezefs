@@ -5,6 +5,8 @@ use std::fs::{self, Metadata};
 use std::io;
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use rustix::fs::{FileType, XattrFlags, getxattr, setxattr};
@@ -105,30 +107,45 @@ pub fn status(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// Compresses all files that are worth it, now. Returns false if one could not be done.
+/// Compresses all files that are worth it, now and with all processors. Returns false if one
+/// could not be done.
 pub fn compress(path: &Path) -> io::Result<bool> {
     need_mount(path)?;
-    let (mut count, mut packed, mut in_use, mut failed) = (0, 0, 0, 0);
-    each_file(path, &mut |path, _| {
-        count += 1;
-        if number(path, STORED).is_some() {
-            return;
-        }
-        match setxattr(path, COMPRESS, b"", XattrFlags::empty()) {
-            Ok(()) => packed += u64::from(number(path, STORED).is_some()),
-            Err(Errno::BUSY) => in_use += 1,
-            Err(error) => {
-                eprintln!("squeezefs: {}: {error}", path.display());
-                failed += 1;
+    let mut files_left = Vec::new();
+    each_file(path, &mut |path, _| files_left.push(path.to_owned()))?;
+    let count = files_left.len() as u64;
+    let files_left = Mutex::new(files_left.into_iter());
+    let [packed, in_use, failed] = [const { AtomicU64::new(0) }; 3];
+    let work = || {
+        while let Some(path) = { files_left.lock().unwrap().next() } {
+            if number(&path, STORED).is_some() {
+                continue;
             }
+            let counter = match setxattr(&path, COMPRESS, b"", XattrFlags::empty()) {
+                Ok(()) if number(&path, STORED).is_some() => &packed,
+                // Deleted meanwhile
+                Ok(()) | Err(Errno::NOENT) => continue,
+                Err(Errno::BUSY) => &in_use,
+                Err(error) => {
+                    eprintln!("squeezefs: {}: {error}", path.display());
+                    &failed
+                }
+            };
+            counter.fetch_add(1, Ordering::Relaxed);
         }
-    })?;
-    let mut line = format!("Compressed {packed} of {}", files(count));
-    if in_use > 0 {
+    };
+    std::thread::scope(|scope| {
+        for _ in 1..std::thread::available_parallelism().map_or(1, |n| n.get()) {
+            scope.spawn(work);
+        }
+        work();
+    });
+    let mut line = format!("Compressed {} of {}", packed.into_inner(), files(count));
+    if let in_use @ 1.. = in_use.into_inner() {
         line += &format!(", {in_use} in use");
     }
     println!("{line}");
-    Ok(failed == 0)
+    Ok(failed.into_inner() == 0)
 }
 
 /// Turns a source directory back into plain files. Returns false if one could not be done.
