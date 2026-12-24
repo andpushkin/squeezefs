@@ -25,7 +25,7 @@ pub fn processors() -> usize {
 
 /// Those who have work to do always get a place. Helpers only get one if there is room.
 pub struct Crew {
-    room: usize,
+    room: AtomicUsize,
     places: AtomicUsize,
     /// Nanoseconds
     cpu: AtomicU64,
@@ -50,7 +50,21 @@ impl Drop for Place<'_> {
 
 impl Crew {
     pub fn new(room: usize) -> Crew {
-        Crew { room, places: AtomicUsize::new(0), cpu: AtomicU64::new(0) }
+        Crew { room: AtomicUsize::new(room), places: AtomicUsize::new(0), cpu: AtomicU64::new(0) }
+    }
+
+    pub fn room(&self) -> usize {
+        self.room.load(Ordering::Relaxed)
+    }
+
+    /// If there is less room than before, helpers leave after the piece that they work on.
+    pub fn set_room(&self, room: usize) {
+        self.room.store(room, Ordering::Relaxed);
+    }
+
+    /// Whether helpers should leave
+    pub fn is_crowded(&self) -> bool {
+        self.places.load(Ordering::Relaxed) > self.room()
     }
 
     /// How much processor time all used while they had a place
@@ -87,7 +101,7 @@ impl Crew {
         scope: &'scope Scope<'scope, '_>,
         work: impl FnOnce() + Send + 'scope,
     ) -> bool {
-        if self.places.fetch_add(1, Ordering::Relaxed) >= self.room {
+        if self.places.fetch_add(1, Ordering::Relaxed) >= self.room() {
             self.places.fetch_sub(1, Ordering::Relaxed);
             return false;
         }
@@ -151,12 +165,20 @@ impl Crew {
             true
         };
         let _place = self.join();
+        let threads = AtomicUsize::new(1);
+        let help = || {
+            while !self.is_crowded() && step() {}
+            threads.fetch_sub(1, Ordering::Relaxed);
+        };
         scope(|scope| {
-            let mut threads = 1;
             loop {
-                // There can be more room than before, when others have finished their files
-                while left.load(Ordering::Relaxed) > threads * share && self.hire(scope, || while step() {}) {
-                    threads += 1;
+                // There can be more room than before
+                while left.load(Ordering::Relaxed) > threads.load(Ordering::Relaxed) * share {
+                    threads.fetch_add(1, Ordering::Relaxed);
+                    if !self.hire(scope, help) {
+                        threads.fetch_sub(1, Ordering::Relaxed);
+                        break;
+                    }
                 }
                 if !step() {
                     break;
@@ -214,6 +236,41 @@ mod tests {
         full.each(2, 1, &mut || true, &|_| full.each(2, 1, &mut || true, &work)).unwrap();
         assert_eq!(most.load(Ordering::SeqCst), 1);
         assert_eq!(full.places.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn room_can_change_meanwhile() {
+        let crew = Crew::new(4);
+        let (now, most) = (AtomicUsize::new(0), [const { AtomicUsize::new(0) }; 3]);
+        let work = |i: usize| {
+            most[i / 40].fetch_max(now.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+            // Those that began before may still be there at 40 and 80
+            match i {
+                30 => crew.set_room(1),
+                70 => crew.set_room(3),
+                _ => {}
+            }
+            sleep(Duration::from_millis(5));
+            now.fetch_sub(1, Ordering::SeqCst);
+            Ok(true)
+        };
+        assert!(crew.each(120, 1, &mut || true, &work).unwrap());
+        assert_eq!(most[0].load(Ordering::SeqCst), 4);
+        assert_eq!(most[2].load(Ordering::SeqCst), 3);
+        let alone = AtomicUsize::new(0);
+        crew.set_room(4);
+        let work = |i: usize| {
+            if i == 10 {
+                crew.set_room(1);
+            }
+            if i > 20 {
+                alone.fetch_max(crew.places.load(Ordering::Relaxed), Ordering::Relaxed);
+            }
+            sleep(Duration::from_millis(5));
+            Ok(true)
+        };
+        assert!(crew.each(40, 1, &mut || true, &work).unwrap());
+        assert_eq!(alone.into_inner(), 1);
     }
 
     #[test]

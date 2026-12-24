@@ -3,10 +3,12 @@
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
-use crate::crew::Crew;
+use crate::crew::{Crew, processors};
 
 /// How long the load is measured
 const PERIOD: Duration = Duration::from_secs(1);
+/// How often to look whether others need a processor, while all are used
+const GLANCE: Duration = Duration::from_millis(200);
 /// `/proc/stat` counts in hundredths of a second on every architecture
 const TICKS_PER_SECOND: f64 = 100.0;
 
@@ -67,18 +69,26 @@ impl Sample {
     }
 }
 
-/// Lets a crew work only while the rest of the machine is idle
+/// Lets a crew work only while the rest of the machine is idle.
+///
+/// It gets all processors only if nobody else needs any. The scheduler may otherwise leave another
+/// program on a slow one, even though we have the lowest priority: with 4 of 8 processors in use,
+/// one took three times as long. With 2 it took as long as with 1.
 pub struct Gate<'a> {
     crew: &'a Crew,
+    /// The room that the crew has when nothing else runs
+    all: usize,
     threshold: f64,
     idle: bool,
     last: Sample,
+    glance: Sample,
 }
 
 impl Gate<'_> {
     /// `threshold` is the share of all processors that others may use. 1 and more never waits.
     pub fn new(crew: &Crew, threshold: f64) -> Gate<'_> {
-        Gate { crew, threshold, idle: false, last: Sample::now(crew) }
+        let now = Sample::now(crew);
+        Gate { crew, all: crew.room(), threshold, idle: false, last: now, glance: now }
     }
 
     /// To be called before each short piece of work. Waits while the machine is busy.
@@ -91,6 +101,11 @@ impl Gate<'_> {
         // does not matter.
         let age = self.last.at.elapsed();
         if self.idle && (age < PERIOD || age < PERIOD * 3 && self.look()) {
+            if self.glance.at.elapsed() >= GLANCE {
+                let now = Sample::now(self.crew);
+                self.make_room(now.load_since(self.glance));
+                self.glance = now;
+            }
             return !stop();
         }
         loop {
@@ -110,9 +125,19 @@ impl Gate<'_> {
     /// Whether the machine was idle since the last look
     fn look(&mut self) -> bool {
         let now = Sample::now(self.crew);
-        self.idle = now.load_since(self.last) < self.threshold;
+        let load = now.load_since(self.last);
+        self.idle = load < self.threshold;
         self.last = now;
+        if now.at - self.glance.at >= PERIOD {
+            self.make_room(load);
+            self.glance = now;
+        }
         self.idle
+    }
+
+    fn make_room(&self, load: f64) {
+        let nobody_else = load * (processors() as f64) < 0.5;
+        self.crew.set_room(if nobody_else { self.all } else { (self.all / 4).max(1) });
     }
 }
 
@@ -175,6 +200,19 @@ mod tests {
         let mut gate = Gate::new(&crew, 0.0);
         assert!(!gate.pass(&|| start.elapsed() > Duration::from_millis(300)));
         assert!(start.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn less_room_when_others_work() {
+        let crew = Crew::new(8);
+        let gate = Gate::new(&crew, 0.5);
+        gate.make_room(1.0 / processors() as f64);
+        assert_eq!(crew.room(), 2);
+        gate.make_room(0.1 / processors() as f64);
+        assert_eq!(crew.room(), 8);
+        let crew = Crew::new(3);
+        Gate::new(&crew, 0.5).make_room(1.0);
+        assert_eq!(crew.room(), 1);
     }
 
     #[test]

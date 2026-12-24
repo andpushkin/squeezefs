@@ -48,18 +48,15 @@ fn run(engine: &Engine, idle_threshold: f64) {
     let gate = Mutex::new(Gate::new(engine.crew(), idle_threshold));
     // While one waits here because others need the processor, all do
     let go_on = || gate.lock().unwrap().pass(&stop);
-    let work = |ino| {
-        if !go_on() {
-            return engine.unpin(ino);
-        }
-        match engine.work_on(ino, &mut { go_on }) {
-            Ok(outcome) => log::debug!("inode {ino}: {outcome:?}"),
-            // It stays as it was, and is tried again after its next use
-            Err(error) => log::info!("cannot compress inode {ino}: {error}"),
-        }
+    let work = |ino| match engine.work_on(ino, &mut { go_on }) {
+        Ok(outcome) => log::debug!("inode {ino}: {outcome:?}"),
+        // It stays as it was, and is tried again after its next use
+        Err(error) => log::info!("cannot compress inode {ino}: {error}"),
     };
     let help = || {
-        while let Some(ino) = queue.next(Duration::ZERO) {
+        while !engine.crew().is_crowded()
+            && let Some(ino) = queue.next(Duration::ZERO)
+        {
             work(ino);
         }
     };

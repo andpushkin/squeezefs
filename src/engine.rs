@@ -209,11 +209,11 @@ pub struct Engine {
     unsaved: Mutex<BTreeSet<u64>>,
     /// Folders whose saved lists may be incomplete
     unsure: Mutex<BTreeSet<u64>>,
-    /// How many files from the queue are being compressed
+    /// How many files were taken from the queue and are not done
     working: AtomicUsize,
-    /// Those who compress
+    /// Those who compress files from the queue
     crew: Crew,
-    /// Those who unpack files because a program waits
+    /// Those who work because somebody waits for it
     urgent: Crew,
     queue: Queue,
     helpers: Helpers,
@@ -1200,10 +1200,11 @@ impl Engine {
         &self.urgent
     }
 
-    /// Compresses a file from the queue.
+    /// Compresses a file from the queue, once `go_on` lets it.
     pub fn work_on(&self, ino: u64, go_on: &mut (dyn FnMut() -> bool + Send)) -> io::Result<Outcome> {
         self.working.fetch_add(1, Ordering::Relaxed);
-        let result = self.compress(ino, go_on);
+        // While it waits here it still counts as a file that is not done
+        let result = if go_on() { self.compress_with(&self.crew, ino, go_on) } else { Ok(Outcome::Changed) };
         self.working.fetch_sub(1, Ordering::Relaxed);
         self.unpin(ino);
         result
@@ -1246,11 +1247,21 @@ impl Engine {
         self.tree.write().unwrap().unpin(ino);
     }
 
+    /// Compresses a file while somebody waits for it.
+    pub fn compress(&self, ino: u64, go_on: &mut (dyn FnMut() -> bool + Send)) -> io::Result<Outcome> {
+        self.compress_with(&self.urgent, ino, go_on)
+    }
+
     /// Compresses a file that is not open, if that is worth it.
     ///
     /// `go_on` is called before each piece and may wait. The file can be used meanwhile.
-    pub fn compress(&self, ino: u64, go_on: &mut (dyn FnMut() -> bool + Send)) -> io::Result<Outcome> {
-        let _place = self.crew.join();
+    fn compress_with(
+        &self,
+        crew: &Crew,
+        ino: u64,
+        go_on: &mut (dyn FnMut() -> bool + Send),
+    ) -> io::Result<Outcome> {
+        let _place = crew.join();
         let node = self.node(ino)?;
         let (src, meta, checked, version) = {
             let mut state = node.state.lock().unwrap();
@@ -1306,14 +1317,14 @@ impl Engine {
         // Fails early if something cannot be kept. The times change again, so once more later.
         copy_metadata(&src, &temp.file)?;
         let mut go_on = || node.version.load(Ordering::Relaxed) == version && go_on();
-        match format::pack(&src, &temp.file, self.options.level, limit, &self.crew, &mut go_on)? {
+        match format::pack(&src, &temp.file, self.options.level, limit, crew, &mut go_on)? {
             Packed::Done(_) => {}
             Packed::TooBig => return not_worth_it(),
             Packed::Stopped => return Ok(Outcome::Changed),
         }
         temp.file.sync_all()?;
         let reader = Reader::open(temp.file.try_clone()?)?.ok_or(io::ErrorKind::InvalidData)?;
-        if !format::same_content(&src, &reader, &self.crew, &mut go_on)? {
+        if !format::same_content(&src, &reader, crew, &mut go_on)? {
             if go_on() {
                 log::error!("a compressed copy was not the same as the file and is thrown away");
             }
