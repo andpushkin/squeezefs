@@ -1,6 +1,6 @@
 [package]
 name = "squeezefs"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 license = "MIT"
 description = "FUSE layer over any directory that compresses closed files while the CPU is idle"
