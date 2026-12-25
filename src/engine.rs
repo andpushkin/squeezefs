@@ -2295,11 +2295,22 @@ mod tests {
             let m = m.again();
             let ino = m.find("file");
             let time = fs::metadata(m.dir.path().join("file")).unwrap().modified().unwrap();
-            let disk = rfs::statvfs(m.dir.path()).unwrap();
-            let free = disk.f_bavail * disk.f_frsize;
-            assert!(free < 2 << 30, "this disk is too large to be filled");
             let filler = File::create(m.dir.path().join("filler")).unwrap();
-            rfs::fallocate(&filler, rfs::FallocateFlags::empty(), 0, free - len - room).unwrap();
+            let start = Instant::now();
+            loop {
+                // What was just deleted counts as free, but btrfs gives it back only when all is written
+                rfs::syncfs(&filler).unwrap();
+                let disk = rfs::statvfs(m.dir.path()).unwrap();
+                let free = disk.f_bavail * disk.f_frsize;
+                assert!(free < 2 << 30, "this disk is too large to be filled");
+                match rfs::fallocate(&filler, rfs::FallocateFlags::empty(), 0, free - len - room) {
+                    Err(Errno::NOSPC) if start.elapsed().as_secs() < 10 => {
+                        filler.set_len(0).unwrap();
+                        std::thread::sleep(Duration::from_millis(100));
+                    }
+                    result => break result.unwrap(),
+                }
+            }
             filler.sync_all().unwrap();
 
             let opened = m.engine.open(ino, true, false);
